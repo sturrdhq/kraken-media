@@ -1,0 +1,208 @@
+import "media"
+import { StreamKind, VideoReader } from "media"
+import "std/fs"
+import "std/math"
+import "std/path"
+
+test "FFmpeg linked versions are reported" {
+    media.set_quiet(true)
+    let ver = media.ffmpeg_versions()
+    assert(ver.contains("avformat=") && ver.contains("avcodec=") && ver.contains("avutil="))
+}
+
+test "encode MP4 from RGBA frames, probe metadata, stream frames, scale via swscale, seek, and remux to MKV" {
+    media.set_quiet(true)
+    let dir = fs.make_temp_dir() else err {
+        assert(false, f"temp dir failed: {err}")
+        return
+    }
+    let mp4_path = path.join(&dir, "clip.mp4")
+    let mkv_path = path.join(&dir, "clip.mkv")
+
+    // Encode 16 frames: first 8 bright red, next 8 bright green at 16 fps (1.0s video)
+    let mut writer = media.create_video(&mp4_path, 64, 48, 16) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"create_video failed: {err}")
+        return
+    }
+    let red_frame = media.solid_rgba(64, 48, 240u8, 20u8, 20u8)
+    let green_frame = media.solid_rgba(64, 48, 20u8, 230u8, 30u8)
+    for _ in 0..8 {
+        writer.write_rgba(&red_frame) else err {
+            fs.remove_all(&dir) else _ {}
+            assert(false, f"write red frame failed: {err}")
+            return
+        }
+    }
+    for _ in 0..8 {
+        writer.write_rgba(&green_frame) else err {
+            fs.remove_all(&dir) else _ {}
+            assert(false, f"write green frame failed: {err}")
+            return
+        }
+    }
+    writer.finish() else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"finish failed: {err}")
+        return
+    }
+
+    // Probe MP4 metadata
+    let info = media.probe(&mp4_path) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"probe failed: {err}")
+        return
+    }
+    assert(info.format.contains("mp4"))
+    assert(info.duration_sec > 0.5)
+    let vs = info.video_stream() else {
+        fs.remove_all(&dir) else _ {}
+        assert(false, "expected video stream")
+        return
+    }
+    assert(vs.kind == StreamKind.Video && vs.width == 64 && vs.height == 48)
+    assert(vs.fps > 15.0 && vs.fps < 17.0)
+
+    // Decode all frames at native size and check exact count & colors
+    let mut reader = VideoReader.open(&mp4_path) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"VideoReader.open failed: {err}")
+        return
+    }
+    assert(reader.width() == 64 && reader.height() == 48)
+    let mut count = 0
+    let mut first_r = 0u8
+    let mut last_g = 0u8
+    while true {
+        let frame = reader.next_frame() else err {
+            fs.remove_all(&dir) else _ {}
+            assert(false, f"next_frame failed: {err}")
+            return
+        } else { break }
+        assert(frame.rgba.len() == 64 * 48 * 4)
+        let center = ((24 * 64) + 32) * 4
+        if count == 0 {
+            first_r = frame.rgba[center]
+        }
+        last_g = frame.rgba[center + 1]
+        count += 1
+    }
+    assert(count == 16)
+    assert(first_r > 180u8)
+    assert(last_g > 180u8)
+
+    // Decode scaled down to 32x24 via libswscale
+    let mut scaled = VideoReader.open_scaled(&mp4_path, 32, 24) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"open_scaled failed: {err}")
+        return
+    }
+    let sf = scaled.next_frame() else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"scaled next_frame failed: {err}")
+        return
+    } else {
+        fs.remove_all(&dir) else _ {}
+        assert(false, "expected scaled frame")
+        return
+    }
+    assert(sf.width == 32 && sf.height == 24 && sf.rgba.len() == 32 * 24 * 4)
+
+    // Extract frame at 0.6s (green half)
+    let mid = media.extract_frame(&mp4_path, 0.6) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"extract_frame failed: {err}")
+        return
+    }
+    let mid_off = ((24 * 64) + 32) * 4
+    assert(mid.rgba[mid_off + 1] > 180u8 && mid.rgba[mid_off] < 80u8)
+
+    // Lossless remux MP4 -> MKV
+    media.remux(&mp4_path, &mkv_path) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"remux failed: {err}")
+        return
+    }
+    let mkv_info = media.probe(&mkv_path) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"probe mkv failed: {err}")
+        return
+    }
+    assert(mkv_info.format.contains("matroska"))
+    let mkv_vs = mkv_info.video_stream() else {
+        fs.remove_all(&dir) else _ {}
+        assert(false, "expected mkv video stream")
+        return
+    }
+    assert(mkv_vs.width == 64 && mkv_vs.height == 48)
+
+    fs.remove_all(&dir) else _ {}
+}
+
+test "write WAV sine tone, probe audio stream, decode native PCM, and resample 44100Hz mono to 22050Hz stereo" {
+    media.set_quiet(true)
+    let dir = fs.make_temp_dir() else err {
+        assert(false, f"temp dir failed: {err}")
+        return
+    }
+    let wav_path = path.join(&dir, "tone.wav")
+
+    // Generate 0.25s 440Hz sine wave at 44100Hz mono (11025 samples)
+    let mut tone: [f32] = []
+    tone.reserve(11025)
+    for i in 0..11025 {
+        let t = (i as float) / 44100.0
+        let sample = math.sin(2.0 * 3.141592653589793 * 440.0 * t) * 0.6
+        tone.push(sample as f32)
+    }
+
+    media.write_wav(&wav_path, 44100, 1, &tone) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"write_wav failed: {err}")
+        return
+    }
+
+    let info = media.probe(&wav_path) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"probe wav failed: {err}")
+        return
+    }
+    let aud = info.audio_stream() else {
+        fs.remove_all(&dir) else _ {}
+        assert(false, "expected audio stream")
+        return
+    }
+    assert(aud.sample_rate == 44100 && aud.channels == 1)
+
+    // Decode native mono
+    let decoded = media.decode_audio(&wav_path, 0, 0) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"decode_audio native failed: {err}")
+        return
+    }
+    assert(decoded.sample_rate == 44100 && decoded.channels == 1)
+    assert(decoded.samples.len() == 11025)
+    assert(decoded.duration_sec() > 0.24 && decoded.duration_sec() < 0.26)
+
+    // Resample to 22050Hz stereo via libswresample
+    let resampled = media.decode_audio(&wav_path, 22050, 2) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"decode_audio resampled failed: {err}")
+        return
+    }
+    assert(resampled.sample_rate == 22050 && resampled.channels == 2)
+    // ~5512 stereo frames = ~11025 interleaved samples
+    assert(resampled.samples.len() >= 10000 && resampled.samples.len() <= 12000)
+
+    // Confirm non-silent signal energy
+    let mut peak: f32 = 0.0f32
+    for s in &resampled.samples {
+        let a = s < 0.0f32 ? -s : s
+        if a > peak {
+            peak = a
+        }
+    }
+    assert(peak > 0.4f32 && peak < 0.75f32)
+
+    fs.remove_all(&dir) else _ {}
+}

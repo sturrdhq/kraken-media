@@ -1,0 +1,24 @@
+import "media"
+import "std/fs"
+import "std/path"
+
+fn main() fails str {
+    media.set_quiet(true)
+    let dir = try fs.make_temp_dir()
+    let mp4_path = path.join(&dir, "demo.mp4")
+
+    let mut w = try media.create_video(&mp4_path, 96, 64, 24)
+    for f in 0..12 {
+        let r = ((f * 20) % 256) as u8
+        let frame = media.solid_rgba(96, 64, r, 90u8, 200u8)
+        try w.write_rgba(&frame)
+    }
+    try w.finish()
+
+    let info = try media.probe(&mp4_path)
+    let first = try media.extract_frame(&mp4_path, 0.0)
+    print(
+        f"kraken-media demo ok: {media.ffmpeg_versions()} | probed {info.format} {first.width}x{first.height} ({info.streams.len()} stream)",
+    )
+    try fs.remove_all(&dir)
+}

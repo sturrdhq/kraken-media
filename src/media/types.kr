@@ -1,0 +1,134 @@
+/// Stream type reported by `media.probe`.
+pub enum StreamKind {
+    /// Video stream.
+    Video
+    /// Audio stream.
+    Audio
+    /// Subtitle stream.
+    Subtitle
+    /// Data or attachment stream.
+    Other
+}
+
+/// Metadata for a single stream inside a media container.
+pub struct StreamInfo {
+    /// Zero-based stream index inside the container.
+    pub index: int
+    /// Kind of stream (`Video`, `Audio`, `Subtitle`, `Other`).
+    pub kind: StreamKind
+    /// Codec name (such as `"h264"`, `"mpeg4"`, `"aac"`, `"pcm_s16le"`).
+    pub codec: str
+    /// Video width in pixels (0 for non-video streams).
+    pub width: int
+    /// Video height in pixels (0 for non-video streams).
+    pub height: int
+    /// Video frame rate in frames per second (0.0 for non-video streams).
+    pub fps: float
+    /// Audio sample rate in Hz (0 for non-audio streams).
+    pub sample_rate: int
+    /// Audio channel count (0 for non-audio streams).
+    pub channels: int
+    /// Stream bit rate in bits per second.
+    pub bit_rate: int
+    /// Stream duration in seconds.
+    pub duration_sec: float
+}
+
+/// Container-level metadata returned by `media.probe`.
+///
+/// ```kraken
+/// import "media"
+///
+/// fn inspect_clip(path: &str) fails str {
+///     let info = try media.probe(path)
+///     print(info.format, info.duration_sec, info.streams.len())
+/// }
+/// ```
+pub struct MediaInfo {
+    /// Container format name (such as `"mov,mp4,m4a,3gp,3g2,mj2"` or `"matroska,webm"`).
+    pub format: str
+    /// Total duration in seconds.
+    pub duration_sec: float
+    /// Overall container bit rate in bits per second.
+    pub bit_rate: int
+    /// All streams found inside the container.
+    pub streams: [StreamInfo]
+
+    /// Returns the first video stream in the file, if any.
+    pub fn video_stream(&self) -> StreamInfo? {
+        for s in &self.streams {
+            if s.kind == StreamKind.Video {
+                return s.copy()
+            }
+        }
+        return none
+    }
+
+    /// Returns the first audio stream in the file, if any.
+    pub fn audio_stream(&self) -> StreamInfo? {
+        for s in &self.streams {
+            if s.kind == StreamKind.Audio {
+                return s.copy()
+            }
+        }
+        return none
+    }
+}
+
+/// One decoded RGBA8 video frame with presentation timestamp.
+pub struct VideoFrame {
+    /// Frame width in pixels.
+    pub width: int
+    /// Frame height in pixels.
+    pub height: int
+    /// Presentation timestamp in seconds.
+    pub pts_sec: float
+    /// Tightly packed RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba: [u8]
+}
+
+/// Decoded interleaved float32 PCM audio buffer.
+pub struct AudioBuffer {
+    /// Sample rate in Hz.
+    pub sample_rate: int
+    /// Number of interleaved audio channels (`1` = mono, `2` = stereo).
+    pub channels: int
+    /// Interleaved float32 PCM samples in `[-1.0, 1.0]`.
+    pub samples: [f32]
+
+    /// Total duration of the decoded audio buffer in seconds.
+    pub fn duration_sec(&self) -> float {
+        if self.sample_rate <= 0 || self.channels <= 0 {
+            return 0.0
+        }
+        return (self.samples.len() as float) / ((self.sample_rate * self.channels) as float)
+    }
+}
+
+/// Encoding options for `VideoWriter.create`.
+pub struct VideoEncodeConfig {
+    /// Video codec name (empty string defaults to `"mpeg4"`, or use `"libx264"`, `"mjpeg"`, etc.).
+    pub codec: str
+    /// Output width in pixels (must be even for YUV420P codecs).
+    pub width: int
+    /// Output height in pixels (must be even for YUV420P codecs).
+    pub height: int
+    /// Frames per second.
+    pub fps: int
+    /// Target bit rate in bits per second (for example `1_500_000`).
+    pub bit_rate: int
+    /// Keyframe interval (GOP size).
+    pub gop_size: int
+
+    /// Sensible defaults for `width x height` at `fps` frames per second.
+    pub fn standard(width: int, height: int, fps: int) -> VideoEncodeConfig {
+        return VideoEncodeConfig(
+            codec: str("mpeg4"),
+            width: width,
+            height: height,
+            fps: fps,
+            bit_rate: 1500000,
+            gop_size: 12,
+        )
+    }
+}

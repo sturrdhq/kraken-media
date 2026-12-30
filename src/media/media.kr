@@ -1,0 +1,502 @@
+import "std/c"
+
+extern "C" from "media_shim.h" {
+    struct kmed_probe
+    struct kmed_video_reader
+    struct kmed_audio_reader
+    struct kmed_video_writer
+
+    struct kmed_probe_header {
+        format_name: [u8; 128]
+        duration_sec: f64
+        bit_rate: i64
+        stream_count: i32
+    }
+
+    struct kmed_stream_info {
+        index: i32
+        media_type: i32
+        codec_name: [u8; 64]
+        width: i32
+        height: i32
+        fps: f64
+        sample_rate: i32
+        channels: i32
+        bit_rate: i64
+        duration_sec: f64
+    }
+
+    fn kmed_versions(buf: *mut u8, cap: usize)
+    fn kmed_last_error() -> *u8
+    fn kmed_set_log_quiet(quiet: bool)
+
+    fn kmed_probe_open(path: *u8, hdr: *mut kmed_probe_header) -> *mut kmed_probe?
+    fn kmed_probe_stream(p: *mut kmed_probe, idx: i32, out: *mut kmed_stream_info) -> bool
+    fn kmed_probe_close(p: *mut kmed_probe)
+
+    fn kmed_vreader_open(path: *u8, out_w: i32, out_h: i32) -> *mut kmed_video_reader?
+    fn kmed_vreader_close(r: *mut kmed_video_reader)
+    fn kmed_vreader_width(r: *mut kmed_video_reader) -> i32
+    fn kmed_vreader_height(r: *mut kmed_video_reader) -> i32
+    fn kmed_vreader_fps(r: *mut kmed_video_reader) -> f64
+    fn kmed_vreader_duration(r: *mut kmed_video_reader) -> f64
+    fn kmed_vreader_codec(r: *mut kmed_video_reader) -> *u8
+    fn kmed_vreader_seek(r: *mut kmed_video_reader, sec: f64) -> bool
+    fn kmed_vreader_next(
+        r: *mut kmed_video_reader,
+        rgba_out: *mut u8,
+        rgba_cap: usize,
+        pts_sec: *mut f64,
+    ) -> i32
+
+    fn kmed_areader_open(
+        path: *u8,
+        target_rate: i32,
+        target_channels: i32,
+    ) -> *mut kmed_audio_reader?
+    fn kmed_areader_close(r: *mut kmed_audio_reader)
+    fn kmed_areader_sample_rate(r: *mut kmed_audio_reader) -> i32
+    fn kmed_areader_channels(r: *mut kmed_audio_reader) -> i32
+    fn kmed_areader_duration(r: *mut kmed_audio_reader) -> f64
+    fn kmed_areader_codec(r: *mut kmed_audio_reader) -> *u8
+    fn kmed_areader_next(r: *mut kmed_audio_reader, out_samples: *mut (*mut f32?)) -> i32
+    fn kmed_free_floats(ptr: *mut f32?)
+    fn kmed_get_float(arr: *f32, idx: usize) -> f32
+
+    fn kmed_vwriter_create(
+        path: *u8,
+        codec_name: *u8,
+        width: i32,
+        height: i32,
+        fps: i32,
+        bit_rate: i64,
+        gop_size: i32,
+    ) -> *mut kmed_video_writer?
+    fn kmed_vwriter_write_rgba(w: *mut kmed_video_writer, rgba: *u8, len: usize) -> bool
+    fn kmed_vwriter_finish(w: *mut kmed_video_writer) -> bool
+    fn kmed_vwriter_close(w: *mut kmed_video_writer)
+
+    fn kmed_remux(src_path: *u8, dst_path: *u8) -> bool
+    fn kmed_write_wav_f32(
+        path: *u8,
+        sample_rate: i32,
+        channels: i32,
+        samples: *f32,
+        sample_count: usize,
+    ) -> bool
+}
+
+/// Frame-by-frame streaming video decoder backed by FFmpeg `libavformat`, `libavcodec`, and `libswscale`.
+/// Automatically closes its FFmpeg handles when dropped.
+///
+/// ```kraken
+/// import "media"
+///
+/// fn count_frames(path: &str) -> int fails str {
+///     let mut reader = try media.VideoReader.open(path)
+///     let mut n = 0
+///     while true {
+///         let _frame = (try reader.next_frame()) else { break }
+///         n += 1
+///     }
+///     return n
+/// }
+/// ```
+pub struct VideoReader {
+    raw: *mut kmed_video_reader
+
+    auto fn close(self) {
+        kmed_vreader_close(self.raw)
+    }
+
+    /// Opens the primary video stream of `path` at its native resolution.
+    pub fn open(path: &str) -> VideoReader fails str {
+        return try VideoReader.open_scaled(path, 0, 0)
+    }
+
+    /// Opens the primary video stream of `path`, scaling every decoded frame to `out_width x out_height`
+    /// via `libswscale` (pass `0, 0` for native size).
+    pub fn open_scaled(path: &str, out_width: int, out_height: int) -> VideoReader fails str {
+        let cp = c.text(path) else { fail str("path contains NUL byte") }
+        let raw = kmed_vreader_open(&cp, out_width as i32, out_height as i32) else {
+            fail last_error()
+        }
+        return VideoReader(raw: raw)
+    }
+
+    /// Decoded output frame width in pixels.
+    pub fn width(&self) -> int {
+        return kmed_vreader_width(self.raw) as int
+    }
+
+    /// Decoded output frame height in pixels.
+    pub fn height(&self) -> int {
+        return kmed_vreader_height(self.raw) as int
+    }
+
+    /// Stream frame rate in frames per second.
+    pub fn fps(&self) -> float {
+        return kmed_vreader_fps(self.raw)
+    }
+
+    /// Stream duration in seconds.
+    pub fn duration_sec(&self) -> float {
+        return kmed_vreader_duration(self.raw)
+    }
+
+    /// Video decoder codec name.
+    pub fn codec(&self) -> str {
+        return c.read_text(kmed_vreader_codec(self.raw)) else str("")
+    }
+
+    /// Seeks to the nearest keyframe at or before `sec` seconds.
+    pub fn seek(&mut self, sec: float) fails str {
+        if !kmed_vreader_seek(self.raw, sec) {
+            fail last_error()
+        }
+    }
+
+    /// Decodes the next video frame into RGBA8 pixels, or returns `none` at end-of-file.
+    pub fn next_frame(&mut self) -> VideoFrame? fails str {
+        let w = self.width()
+        let h = self.height()
+        let byte_len = (w * h * 4) as usize
+        let mut rgba: [u8] = []
+        rgba.reserve(byte_len)
+        let mut i = 0usize
+        while i < byte_len {
+            rgba.push(0u8)
+            i += 1
+        }
+        let mut pts: f64 = 0.0
+        let status = kmed_vreader_next(self.raw, &mut rgba, byte_len, &mut pts)
+        if status < 0i32 {
+            fail last_error()
+        }
+        if status == 0i32 {
+            return none
+        }
+        return VideoFrame(width: w, height: h, pts_sec: pts, rgba: rgba)
+    }
+}
+
+/// Chunk-by-chunk streaming audio decoder backed by FFmpeg `libavcodec` and `libswresample`.
+/// Always outputs normalized interleaved float32 PCM samples. Automatically closed when dropped.
+pub struct AudioReader {
+    raw: *mut kmed_audio_reader
+
+    auto fn close(self) {
+        kmed_areader_close(self.raw)
+    }
+
+    /// Opens the primary audio stream of `path` at its native sample rate and channel count.
+    pub fn open(path: &str) -> AudioReader fails str {
+        return try AudioReader.open_resampled(path, 0, 0)
+    }
+
+    /// Opens the primary audio stream of `path`, resampling on the fly to `target_rate` Hz and
+    /// `target_channels` channels via `libswresample` (pass `0` to keep source rate/channels).
+    pub fn open_resampled(
+        path: &str,
+        target_rate: int,
+        target_channels: int,
+    ) -> AudioReader fails str {
+        let cp = c.text(path) else { fail str("path contains NUL byte") }
+        let raw = kmed_areader_open(&cp, target_rate as i32, target_channels as i32) else {
+            fail last_error()
+        }
+        return AudioReader(raw: raw)
+    }
+
+    /// Output sample rate in Hz.
+    pub fn sample_rate(&self) -> int {
+        return kmed_areader_sample_rate(self.raw) as int
+    }
+
+    /// Output channel count.
+    pub fn channels(&self) -> int {
+        return kmed_areader_channels(self.raw) as int
+    }
+
+    /// Audio stream duration in seconds.
+    pub fn duration_sec(&self) -> float {
+        return kmed_areader_duration(self.raw)
+    }
+
+    /// Audio decoder codec name.
+    pub fn codec(&self) -> str {
+        return c.read_text(kmed_areader_codec(self.raw)) else str("")
+    }
+
+    /// Decodes the next chunk of interleaved float32 PCM samples, or returns `none` at end-of-file.
+    pub fn next_chunk(&mut self) -> [f32]? fails str {
+        let mut ptr: *mut f32? = none
+        let count = kmed_areader_next(self.raw, &mut ptr)
+        if count < 0i32 {
+            fail last_error()
+        }
+        if count == 0i32 {
+            return none
+        }
+        let p = ptr else { return none }
+        let n = count as usize
+        let mut out: [f32] = []
+        out.reserve(n)
+        let mut i = 0usize
+        while i < n {
+            out.push(kmed_get_float(p, i))
+            i += 1
+        }
+        kmed_free_floats(p)
+        return out
+    }
+}
+
+/// Video encoder that converts RGBA8 frames into MP4, MKV, MOV, or AVI files via FFmpeg.
+/// Automatically flushes and closes on drop (or call `.finish()` explicitly to check for write errors).
+///
+/// ```kraken
+/// import "media"
+///
+/// fn record_clip(path: &str) fails str {
+///     let mut w = try media.create_video(path, 160, 120, 30)
+///     let frame = media.solid_rgba(160, 120, 255u8, 91u8, 58u8)
+///     for _ in 0..30 {
+///         try w.write_rgba(&frame)
+///     }
+///     try w.finish()
+/// }
+/// ```
+pub struct VideoWriter {
+    raw: *mut kmed_video_writer
+    /// Encoded video width in pixels.
+    pub width: int
+    /// Encoded video height in pixels.
+    pub height: int
+
+    auto fn close(self) {
+        kmed_vwriter_close(self.raw)
+    }
+
+    /// Creates a new video file using explicit `VideoEncodeConfig` settings.
+    pub fn create(path: &str, cfg: &VideoEncodeConfig) -> VideoWriter fails str {
+        let cp = c.text(path) else { fail str("path contains NUL byte") }
+        let cc = c.text(&cfg.codec) else { fail str("codec name contains NUL byte") }
+        let raw = kmed_vwriter_create(
+            &cp,
+            &cc,
+            cfg.width as i32,
+            cfg.height as i32,
+            cfg.fps as i32,
+            cfg.bit_rate as i64,
+            cfg.gop_size as i32,
+        ) else {
+            fail last_error()
+        }
+        return VideoWriter(raw: raw, width: cfg.width, height: cfg.height)
+    }
+
+    /// Encodes and muxes one RGBA8 frame (`width * height * 4` bytes).
+    pub fn write_rgba(&mut self, rgba: &[u8]) fails str {
+        if !kmed_vwriter_write_rgba(self.raw, rgba, rgba.len()) {
+            fail last_error()
+        }
+    }
+
+    /// Flushes delayed encoder frames and writes the container trailer.
+    pub fn finish(&mut self) fails str {
+        if !kmed_vwriter_finish(self.raw) {
+            fail last_error()
+        }
+    }
+}
+
+/// Silences (`true`) or enables (`false`) FFmpeg stderr log output.
+pub fn set_quiet(quiet: bool) {
+    kmed_set_log_quiet(quiet)
+}
+
+/// Returns the linked FFmpeg library version summary (`libavformat`, `libavcodec`, `libavutil`).
+pub fn ffmpeg_versions() -> str {
+    let mut buf: [u8] = []
+    buf.reserve(160)
+    for _ in 0..160 {
+        buf.push(0u8)
+    }
+    kmed_versions(&mut buf, buf.len())
+    let mut out: [u8] = []
+    for b in &buf {
+        if b == 0u8 {
+            break
+        }
+        out.push(b)
+    }
+    return str.from_utf8(&out) else str("")
+}
+
+/// Probes any audio or video file and returns its container and stream metadata.
+///
+/// ```kraken
+/// import "media"
+///
+/// fn show_info(path: &str) fails str {
+///     let info = try media.probe(path)
+///     print(info.format, info.duration_sec)
+/// }
+/// ```
+pub fn probe(path: &str) -> MediaInfo fails str {
+    let cp = c.text(path) else { fail str("path contains NUL byte") }
+    let mut hdr = kmed_probe_header(
+        format_name: [0u8; 128],
+        duration_sec: 0.0,
+        bit_rate: 0i64,
+        stream_count: 0i32,
+    )
+    let p = kmed_probe_open(&cp, &mut hdr) else {
+        fail last_error()
+    }
+    let mut streams: [StreamInfo] = []
+    let mut i: i32 = 0
+    while i < hdr.stream_count {
+        let mut st = kmed_stream_info(
+            index: 0i32,
+            media_type: 0i32,
+            codec_name: [0u8; 64],
+            width: 0i32,
+            height: 0i32,
+            fps: 0.0,
+            sample_rate: 0i32,
+            channels: 0i32,
+            bit_rate: 0i64,
+            duration_sec: 0.0,
+        )
+        if kmed_probe_stream(p, i, &mut st) {
+            let kind = when st.media_type {
+                0i32 { StreamKind.Video }
+                1i32 { StreamKind.Audio }
+                2i32 { StreamKind.Subtitle }
+                _ { StreamKind.Other }
+            }
+            streams.push(StreamInfo(
+                index: st.index as int,
+                kind: kind,
+                codec: fixed_cstr_64(&st.codec_name),
+                width: st.width as int,
+                height: st.height as int,
+                fps: st.fps,
+                sample_rate: st.sample_rate as int,
+                channels: st.channels as int,
+                bit_rate: st.bit_rate as int,
+                duration_sec: st.duration_sec,
+            ))
+        }
+        i += 1
+    }
+    kmed_probe_close(p)
+    return MediaInfo(
+        format: fixed_cstr_128(&hdr.format_name),
+        duration_sec: hdr.duration_sec,
+        bit_rate: hdr.bit_rate as int,
+        streams: streams,
+    )
+}
+
+/// Seeks to `timestamp_sec` in `path` and decodes a single RGBA8 `VideoFrame`.
+pub fn extract_frame(path: &str, timestamp_sec: float) -> VideoFrame fails str {
+    let mut reader = try VideoReader.open(path)
+    if timestamp_sec > 0.0 {
+        try reader.seek(timestamp_sec)
+    }
+    let mut last: VideoFrame? = none
+    while true {
+        let f = (try reader.next_frame()) else { break }
+        if f.pts_sec >= timestamp_sec || timestamp_sec <= 0.0 {
+            return f
+        }
+        last = f
+    }
+    if let f = last {
+        return f
+    }
+    fail f"no video frame found in '{path}'"
+}
+
+/// Decodes the entire audio stream of `path` into interleaved float32 PCM samples.
+/// Pass `0` for `target_rate` or `target_channels` to keep the source format.
+pub fn decode_audio(path: &str, target_rate: int, target_channels: int) -> AudioBuffer fails str {
+    let mut reader = try AudioReader.open_resampled(path, target_rate, target_channels)
+    let rate = reader.sample_rate()
+    let ch = reader.channels()
+    let mut all: [f32] = []
+    while true {
+        let chunk = (try reader.next_chunk()) else { break }
+        for s in &chunk {
+            all.push(s)
+        }
+    }
+    return AudioBuffer(sample_rate: rate, channels: ch, samples: all)
+}
+
+/// Opens a `VideoWriter` with sensible defaults for `width x height` at `fps` frames per second.
+pub fn create_video(path: &str, width: int, height: int, fps: int) -> VideoWriter fails str {
+    let cfg = VideoEncodeConfig.standard(width, height, fps)
+    return try VideoWriter.create(path, &cfg)
+}
+
+/// Losslessly remuxes streams from `src_path` into `dst_path` (for example `.mp4` to `.mkv`) without re-encoding.
+pub fn remux(src_path: &str, dst_path: &str) fails str {
+    let cs = c.text(src_path) else { fail str("src path contains NUL byte") }
+    let cd = c.text(dst_path) else { fail str("dst path contains NUL byte") }
+    if !kmed_remux(&cs, &cd) {
+        fail last_error()
+    }
+}
+
+/// Writes normalized interleaved float32 PCM samples (`[-1.0, 1.0]`) to a 16-bit PCM WAV file.
+pub fn write_wav(path: &str, sample_rate: int, channels: int, samples: &[f32]) fails str {
+    let cp = c.text(path) else { fail str("path contains NUL byte") }
+    if !kmed_write_wav_f32(&cp, sample_rate as i32, channels as i32, samples, samples.len()) {
+        fail last_error()
+    }
+}
+
+/// Convenience helper creating a solid-color RGBA8 frame buffer (`width * height * 4` bytes).
+pub fn solid_rgba(width: int, height: int, r: u8, g: u8, b: u8) -> [u8] {
+    let count = (width * height) as usize
+    let mut out: [u8] = []
+    out.reserve(count * 4)
+    let mut i = 0usize
+    while i < count {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(255u8)
+        i += 1
+    }
+    return out
+}
+
+fn last_error() -> str {
+    let msg = c.read_text(kmed_last_error()) else str("FFmpeg error")
+    return msg.is_empty() ? str("FFmpeg error") : msg
+}
+
+fn fixed_cstr_64(buf: &[u8; 64]) -> str {
+    let mut bytes: [u8] = []
+    let mut i = 0usize
+    while i < 64 && buf[i] != 0u8 {
+        bytes.push(buf[i])
+        i += 1
+    }
+    return str.from_utf8(&bytes) else str("")
+}
+
+fn fixed_cstr_128(buf: &[u8; 128]) -> str {
+    let mut bytes: [u8] = []
+    let mut i = 0usize
+    while i < 128 && buf[i] != 0u8 {
+        bytes.push(buf[i])
+        i += 1
+    }
+    return str.from_utf8(&bytes) else str("")
+}
