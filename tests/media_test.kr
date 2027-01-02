@@ -465,3 +465,45 @@ test "WAV files with wrong settings and impossible numbers" {
     fs.remove_all(&dir) else _ {}
     assert(said == "", said)
 }
+
+// After each error, the old file is there as it was, and nothing else is in the folder.
+fn check_old_files(dir: &str) fails str {
+    let good = path.join(dir, "good.mp4")
+    try clip(&good, 64, 48, 4, 16, "")
+    for ending in &["flv", "gif", "mpg", "wav", "mp3", "webm", "nothing"] {
+        let to = path.join(dir, f"old.{ending}")
+        try fs.write_file(&to, "an old file")
+        let mut errors = 0
+        media.remux(&good, &to) else _ { errors += 1 }
+        if errors == 1 { assert(try fs.read_file(&to) == "an old file", ending) }
+        try fs.write_file(&to, "an old file")
+        clip(&to, 64, 48, 4, 16, "") else _ { errors += 2 }
+        if errors >= 2 { assert(try fs.read_file(&to) == "an old file", ending) }
+        assert(ending == "gif" || ending == "mpg" || errors > 0, ending)
+        try fs.remove(&to)
+    }
+    // While a video is being written, the old one is still there.
+    let to = path.join(dir, "new.mp4")
+    try fs.write_file(&to, "an old file")
+    let mut w = try media.create_video(&to, 64, 48, 16)
+    try w.write_rgba(&media.solid_rgba(64, 48, 1u8, 2u8, 3u8))
+    assert(try fs.read_file(&to) == "an old file")
+    try w.finish()
+    assert((try media.probe(&to)).streams.len() == 1)
+    try fs.remove(&to)
+    try fs.remove(&good)
+    let left = try fs.list_dir(dir)
+    assert(left.len() == 0, f"{left.len()} files are left")
+}
+
+test "an error never costs the old file, and leaves no other one" {
+    media.set_quiet(true)
+    let dir = fs.make_temp_dir() else err {
+        assert(false, err)
+        return
+    }
+    let mut said = str("")
+    check_old_files(&dir) else err { said = err }
+    fs.remove_all(&dir) else _ {}
+    assert(said == "", said)
+}

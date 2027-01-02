@@ -8,14 +8,17 @@
 #include <libavutil/log.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* More pixels than this in a frame are refused. It is more than three times a frame in 8K. */
 #define MOST_PIXELS 100000000
@@ -87,6 +90,66 @@ static char *file_url(const char *path) {
     return url;
 }
 
+/* A file that is being written. It has a name of its own beside the one that it gets in the end, so that an error never costs
+ * the file that was there before, and nobody ever finds half a file under the right name. */
+typedef struct {
+    char *target;
+    /* NULL if it is written directly: to a pipe or a device, or if no new file can be made in the folder. */
+    char *part;
+} new_file;
+
+static bool make_part(new_file *f, const struct stat *old) {
+    static _Atomic unsigned number = 0;
+    size_t room = strlen(f->target) + 48;
+    char *part = (char *)malloc(room);
+    if (part == NULL) return false;
+    for (int i = 0; i < 100; i++) {
+        snprintf(part, room, "%s.%ld-%u.part", f->target, (long)getpid(), number++);
+        int fd = open(part, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd < 0 && errno == EEXIST) continue;
+        if (fd < 0) break;
+        if (old != NULL) fchmod(fd, old->st_mode & 07777);
+        close(fd);
+        f->part = part;
+        return true;
+    }
+    free(part);
+    return false;
+}
+
+static int new_file_open(new_file *f, AVIOContext **pb, const char *path) {
+    struct stat old;
+    bool is_there = stat(path, &old) == 0;
+    /* A file that can't be changed stays as it is. */
+    if (is_there && access(path, W_OK) != 0) return AVERROR(errno);
+    /* If the name is a link, the file behind it gets replaced, and not the link. */
+    f->target = is_there ? realpath(path, NULL) : strdup(path);
+    if (f->target == NULL) return AVERROR(errno);
+    if (!is_there || S_ISREG(old.st_mode)) make_part(f, is_there ? &old : NULL);
+    char *url = file_url(f->part != NULL ? f->part : f->target);
+    if (url == NULL) return AVERROR(ENOMEM);
+    int ret = avio_open(pb, url, AVIO_FLAG_WRITE);
+    free(url);
+    return ret;
+}
+
+/* Ends it. Without `is_whole`, the file that was there before stays. */
+static int new_file_end(new_file *f, bool is_whole) {
+    int ret = 0;
+    if (f->part != NULL) {
+        if (!is_whole) unlink(f->part);
+        else if (rename(f->part, f->target) != 0) {
+            ret = AVERROR(errno);
+            unlink(f->part);
+        }
+    }
+    free(f->part);
+    free(f->target);
+    f->part = NULL;
+    f->target = NULL;
+    return ret;
+}
+
 /* Opens a file and reads what is in it. */
 static AVFormatContext *open_input(const char *path, const char *failed) {
     char *url = file_url(path);
@@ -144,10 +207,20 @@ static AVCodecContext *open_decoder(AVFormatContext *fmt, enum AVMediaType kind,
     return dec;
 }
 
+/* After an error, the part behind it can often still be read. But some files give the same error for ever, so after this many
+ * that don't get any further in the file, it ends. */
+#define MOST_READ_ERRORS 16
+
+typedef struct {
+    int count;
+    int64_t furthest;
+} read_errors;
+
 /* Gives the decoder its next packet. 1 = done, also if it was the end of the file, -1 = error. */
-static int feed(AVFormatContext *fmt, AVCodecContext *dec, AVPacket *pkt, int index, bool *eof_sent) {
+static int feed(AVFormatContext *fmt, AVCodecContext *dec, AVPacket *pkt, int index, bool *eof_sent, read_errors *errors) {
     int ret;
     while ((ret = av_read_frame(fmt, pkt)) >= 0) {
+        errors->count = 0;
         if (pkt->stream_index != index) {
             av_packet_unref(pkt);
             continue;
@@ -160,12 +233,19 @@ static int feed(AVFormatContext *fmt, AVCodecContext *dec, AVPacket *pkt, int in
         }
         return 1;
     }
+    int64_t at = fmt->pb != NULL ? avio_tell(fmt->pb) : 0;
+    if (at > errors->furthest) {
+        errors->furthest = at;
+        errors->count = 0;
+    }
+    if (ret == AVERROR_EOF || ++errors->count >= MOST_READ_ERRORS) {
+        *eof_sent = true;
+        avcodec_send_packet(dec, NULL);
+    }
     if (ret != AVERROR_EOF) {
         set_av_err("failed to read the file", ret);
         return -1;
     }
-    *eof_sent = true;
-    avcodec_send_packet(dec, NULL);
     return 1;
 }
 
@@ -247,6 +327,7 @@ struct kmed_video_reader {
     int stream_idx;
     int out_w;
     int out_h;
+    read_errors errors;
     bool eof_sent;
     char codec_name[64];
 };
@@ -317,6 +398,7 @@ bool kmed_vreader_seek(kmed_video_reader *r, double sec) {
     avcodec_flush_buffers(r->dec);
     av_frame_unref(r->early);
     r->eof_sent = false;
+    r->errors = (read_errors){0, 0};
     return true;
 }
 
@@ -347,12 +429,19 @@ int32_t kmed_vreader_next(kmed_video_reader *r, double from_sec) {
             set_av_err("failed to decode a frame", ret);
             return -1;
         }
-        if (feed(r->fmt, r->dec, r->pkt, r->stream_idx, &r->eof_sent) < 0) return -1;
+        if (feed(r->fmt, r->dec, r->pkt, r->stream_idx, &r->eof_sent, &r->errors) < 0) return -1;
     }
 }
 
 bool kmed_vreader_take(kmed_video_reader *r, uint8_t *rgba, double *pts_sec) {
     AVFrame *frame = r->frame;
+    /* FFmpeg 6 ends the program here. These are the raw pictures of a camera, where each colour needs two rows. */
+    const AVPixFmtDescriptor *kind = av_pix_fmt_desc_get((enum AVPixelFormat)frame->format);
+    if (kind != NULL && (kind->flags & AV_PIX_FMT_FLAG_BAYER) && (frame->width < 2 || frame->height < 2)) {
+        set_err("a raw picture of a camera needs at least 2x2 pixels");
+        av_frame_unref(frame);
+        return false;
+    }
     /* The size and the format can change in the middle of a video. This only makes a new scaler then. */
     r->sws = sws_getCachedContext(
         r->sws, frame->width, frame->height, (enum AVPixelFormat)frame->format,
@@ -392,7 +481,9 @@ struct kmed_audio_reader {
     int out_channels;
     /* There is a decoded frame that hasn't been resampled yet. */
     bool has_frame;
+    read_errors errors;
     bool eof_sent;
+    bool is_done;
     char codec_name[64];
 };
 
@@ -515,8 +606,12 @@ int32_t kmed_areader_next(kmed_audio_reader *r) {
             if (!is_same) {
                 /* First what is left of the part before. The frame stays for the next call. */
                 int32_t rest = resample(r, NULL);
-                if (rest != 0) return rest;
-                if (!make_resampler(r, &r->frame->ch_layout, (enum AVSampleFormat)r->frame->format, r->frame->sample_rate)) {
+                if (rest > 0) return rest;
+                if (rest < 0 ||
+                    !make_resampler(r, &r->frame->ch_layout, (enum AVSampleFormat)r->frame->format, r->frame->sample_rate)) {
+                    /* Otherwise the next call would try the same again. */
+                    av_frame_unref(r->frame);
+                    r->has_frame = false;
                     return -1;
                 }
             }
@@ -530,12 +625,16 @@ int32_t kmed_areader_next(kmed_audio_reader *r) {
             r->has_frame = true;
             continue;
         }
-        if (ret == AVERROR_EOF || (ret == AVERROR(EAGAIN) && r->eof_sent)) return resample(r, NULL);
+        if (ret == AVERROR_EOF || (ret == AVERROR(EAGAIN) && r->eof_sent)) {
+            int32_t rest = r->is_done ? 0 : resample(r, NULL);
+            if (rest <= 0) r->is_done = true;
+            return rest;
+        }
         if (ret != AVERROR(EAGAIN)) {
             set_av_err("failed to decode the audio", ret);
             return -1;
         }
-        if (feed(r->fmt, r->dec, r->pkt, r->stream_idx, &r->eof_sent) < 0) return -1;
+        if (feed(r->fmt, r->dec, r->pkt, r->stream_idx, &r->eof_sent, &r->errors) < 0) return -1;
     }
 }
 
@@ -553,6 +652,7 @@ struct kmed_video_writer {
     int width;
     int height;
     int64_t next_pts;
+    new_file file;
     bool is_open;
     bool is_whole;
 };
@@ -635,9 +735,8 @@ kmed_video_writer *kmed_vwriter_create(
     );
     ret = AVERROR(ENOMEM);
     if (w->sws == NULL) goto fail;
-    /* Last, so that wrong settings don't empty a file that is there already. */
     failed = "failed to open the new file";
-    if (!(w->fmt->oformat->flags & AVFMT_NOFILE) && (ret = avio_open(&w->fmt->pb, url, AVIO_FLAG_WRITE)) < 0) goto fail;
+    if (!(w->fmt->oformat->flags & AVFMT_NOFILE) && (ret = new_file_open(&w->file, &w->fmt->pb, path)) < 0) goto fail;
     failed = "this format can't hold such a video";
     if ((ret = avformat_write_header(w->fmt, NULL)) < 0) goto fail;
     w->is_open = true;
@@ -675,11 +774,10 @@ bool kmed_vwriter_write_rgba(kmed_video_writer *w, const uint8_t *rgba, size_t l
     w->frame->pts = w->next_pts++;
     w->frame->duration = 1;
     ret = avcodec_send_frame(w->enc, w->frame);
-    if (ret < 0) {
-        set_av_err("send frame failed", ret);
-        return false;
-    }
-    return drain_writer_packets(w);
+    if (ret < 0) set_av_err("send frame failed", ret);
+    /* A video without some of its frames isn't whole, so from here on it has failed. */
+    if (ret < 0 || !drain_writer_packets(w)) w->is_open = false;
+    return w->is_open;
 }
 
 bool kmed_vwriter_finish(kmed_video_writer *w) {
@@ -704,6 +802,10 @@ bool kmed_vwriter_finish(kmed_video_writer *w) {
         set_av_err("failed to write the end of the video", ret);
         return false;
     }
+    if ((ret = new_file_end(&w->file, true)) < 0) {
+        set_av_err("failed to give the finished video its name", ret);
+        return false;
+    }
     w->is_whole = true;
     return true;
 }
@@ -719,11 +821,12 @@ void kmed_vwriter_close(kmed_video_writer *w) {
         if (!(w->fmt->oformat->flags & AVFMT_NOFILE)) avio_closep(&w->fmt->pb);
         avformat_free_context(w->fmt);
     }
+    /* Nothing is left to do here if the video is whole. */
+    new_file_end(&w->file, false);
     free(w);
 }
 
 bool kmed_remux(const char *src_path, const char *dst_path) {
-    /* The first thing that happens to the new file is that it is emptied. */
     struct stat from, to;
     if (stat(src_path, &from) == 0 && stat(dst_path, &to) == 0 && from.st_dev == to.st_dev && from.st_ino == to.st_ino) {
         set_err("both paths lead to the same file");
@@ -732,6 +835,7 @@ bool kmed_remux(const char *src_path, const char *dst_path) {
     AVFormatContext *in_fmt = open_input(src_path, "failed to open the file");
     if (in_fmt == NULL) return false;
     AVFormatContext *out_fmt = NULL;
+    new_file file = {NULL, NULL};
     bool ok = false;
     /* Reading can find more streams later. Those have no place in the new file. */
     unsigned count = in_fmt->nb_streams;
@@ -759,7 +863,7 @@ bool kmed_remux(const char *src_path, const char *dst_path) {
         stream_map[i] = out_idx++;
     }
     failed = "failed to open the new file";
-    if (!(out_fmt->oformat->flags & AVFMT_NOFILE) && (ret = avio_open(&out_fmt->pb, url, AVIO_FLAG_WRITE)) < 0) goto cleanup;
+    if (!(out_fmt->oformat->flags & AVFMT_NOFILE) && (ret = new_file_open(&file, &out_fmt->pb, dst_path)) < 0) goto cleanup;
     failed = "the new format can't hold what is in the file";
     if ((ret = avformat_write_header(out_fmt, NULL)) < 0) goto cleanup;
 
@@ -782,6 +886,7 @@ bool kmed_remux(const char *src_path, const char *dst_path) {
     failed = "failed to write the end of the new file";
     if ((ret = av_write_trailer(out_fmt)) < 0) goto cleanup;
     if (!(out_fmt->oformat->flags & AVFMT_NOFILE) && (ret = avio_closep(&out_fmt->pb)) < 0) goto cleanup;
+    if ((ret = new_file_end(&file, true)) < 0) goto cleanup;
     ok = true;
 
 cleanup:
@@ -793,6 +898,7 @@ cleanup:
         if (!(out_fmt->oformat->flags & AVFMT_NOFILE)) avio_closep(&out_fmt->pb);
         avformat_free_context(out_fmt);
     }
+    new_file_end(&file, false);
     avformat_close_input(&in_fmt);
     return ok;
 }

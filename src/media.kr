@@ -429,13 +429,16 @@ pub fn decode_audio(path: &str, target_rate: int, target_channels: int) -> Audio
     return AudioBuffer(sample_rate: rate, channels: ch, samples: all)
 }
 
-/// Opens a `VideoWriter` with sensible defaults for `width x height` at `fps` frames per second.
+/// Opens a `VideoWriter` with sensible defaults for `width x height` at `fps` frames per second. The video gets its name when it
+/// is finished: until then, and after an error, a file that was there before stays as it is. Only in a folder where you may not
+/// make new files, the old one is written over directly.
 pub fn create_video(path: &str, width: int, height: int, fps: int) -> VideoWriter fails str {
     let cfg = VideoEncodeConfig.standard(width, height, fps)
     return try VideoWriter.create(path, &cfg)
 }
 
-/// Losslessly remuxes streams from `src_path` into `dst_path` (for example `.mp4` to `.mkv`) without re-encoding.
+/// Losslessly remuxes streams from `src_path` into `dst_path` (for example `.mp4` to `.mkv`) without re-encoding. After an error,
+/// a file that was there before stays as it is, as with `create_video`.
 pub fn remux(src_path: &str, dst_path: &str) fails str {
     let cs = try c_path(src_path)
     let cd = try c_path(dst_path)
