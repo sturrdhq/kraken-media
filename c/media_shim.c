@@ -11,11 +11,24 @@
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
-static char g_last_err[512] = "";
+/* More pixels than this in a frame are refused. It is more than three times a frame in 8K. */
+#define MOST_PIXELS 100000000
+#define MOST_CHANNELS 64
+#define MOST_RATE 768000
+
+/* These formats have all they need in the file itself. Others, such as playlists and `concat`, name further files or
+ * addresses, and a file from a stranger could make FFmpeg read those. */
+#define FORMATS "mov,mp4,m4a,3gp,matroska,webm,avi,mpegts,mpeg,mpegvideo,m4v,flv,asf,ogg,wav,w64,mp3,aac,flac,aiff,caf,au," \
+                "gif,h264,hevc,av1,obu,ivf,amr,ac3,eac3,dts,mxf,nut,rm,wv,tta,ape,y4m,yuv4mpegpipe,apng"
+
+/* Each thread has its own, so that two tasks don't get the error of each other. */
+static _Thread_local char g_last_err[512] = "";
 
 static void set_err(const char *msg) {
     if (msg == NULL) {
@@ -61,23 +74,120 @@ void kmed_set_log_quiet(bool quiet) {
     av_log_set_level(quiet ? AV_LOG_QUIET : AV_LOG_WARNING);
 }
 
+/* `file:` in front, so that a path is never taken for an address such as `http://` or `concat:`. */
+static char *file_url(const char *path) {
+    size_t n = strlen(path);
+    char *url = (char *)malloc(n + 6);
+    if (url == NULL) {
+        set_err("out of memory");
+        return NULL;
+    }
+    memcpy(url, "file:", 5);
+    memcpy(url + 5, path, n + 1);
+    return url;
+}
+
+/* Opens a file and reads what is in it. */
+static AVFormatContext *open_input(const char *path, const char *failed) {
+    char *url = file_url(path);
+    if (url == NULL) return NULL;
+    AVDictionary *options = NULL;
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
+    av_dict_set(&options, "format_whitelist", FORMATS, 0);
+    AVFormatContext *fmt = NULL;
+    int ret = avformat_open_input(&fmt, url, NULL, &options);
+    av_dict_free(&options);
+    free(url);
+    if (ret < 0) {
+        set_av_err(failed, ret);
+        return NULL;
+    }
+    ret = avformat_find_stream_info(fmt, NULL);
+    if (ret < 0) {
+        set_av_err("failed to find out what is in the file", ret);
+        avformat_close_input(&fmt);
+        return NULL;
+    }
+    return fmt;
+}
+
+/* A decoder for the best stream of a kind. */
+static AVCodecContext *open_decoder(AVFormatContext *fmt, enum AVMediaType kind, int *index, const char *none) {
+    int at = av_find_best_stream(fmt, kind, -1, -1, NULL, 0);
+    if (at < 0) {
+        set_err(none);
+        return NULL;
+    }
+    AVCodecParameters *par = fmt->streams[at]->codecpar;
+    const AVCodec *codec = avcodec_find_decoder(par->codec_id);
+    if (codec == NULL) {
+        snprintf(g_last_err, sizeof(g_last_err), "this FFmpeg can't decode %s", avcodec_get_name(par->codec_id));
+        return NULL;
+    }
+    AVCodecContext *dec = avcodec_alloc_context3(codec);
+    if (dec == NULL) {
+        set_err("out of memory");
+        return NULL;
+    }
+    dec->max_pixels = MOST_PIXELS;
+    int ret = avcodec_parameters_to_context(dec, par);
+    if (ret >= 0) {
+        dec->pkt_timebase = fmt->streams[at]->time_base;
+        ret = avcodec_open2(dec, codec, NULL);
+    }
+    if (ret < 0) {
+        set_av_err("failed to open the decoder", ret);
+        avcodec_free_context(&dec);
+        return NULL;
+    }
+    *index = at;
+    return dec;
+}
+
+/* Gives the decoder its next packet. 1 = done, also if it was the end of the file, -1 = error. */
+static int feed(AVFormatContext *fmt, AVCodecContext *dec, AVPacket *pkt, int index, bool *eof_sent) {
+    int ret;
+    while ((ret = av_read_frame(fmt, pkt)) >= 0) {
+        if (pkt->stream_index != index) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        ret = avcodec_send_packet(dec, pkt);
+        av_packet_unref(pkt);
+        if (ret < 0 && ret != AVERROR(EAGAIN)) {
+            set_av_err("a damaged part in the file", ret);
+            return -1;
+        }
+        return 1;
+    }
+    if (ret != AVERROR_EOF) {
+        set_av_err("failed to read the file", ret);
+        return -1;
+    }
+    *eof_sent = true;
+    avcodec_send_packet(dec, NULL);
+    return 1;
+}
+
+static double duration_of(AVFormatContext *fmt, AVStream *st) {
+    if (st->duration != AV_NOPTS_VALUE) return (double)st->duration * av_q2d(st->time_base);
+    if (fmt->duration != AV_NOPTS_VALUE) return (double)fmt->duration / (double)AV_TIME_BASE;
+    return 0.0;
+}
+
+static double fps_of(AVStream *st) {
+    if (st->avg_frame_rate.den > 0 && st->avg_frame_rate.num > 0) return av_q2d(st->avg_frame_rate);
+    if (st->r_frame_rate.den > 0 && st->r_frame_rate.num > 0) return av_q2d(st->r_frame_rate);
+    return 0.0;
+}
+
 struct kmed_probe {
     AVFormatContext *fmt;
 };
 
 kmed_probe *kmed_probe_open(const char *path, kmed_probe_header *hdr) {
-    AVFormatContext *fmt = NULL;
-    int ret = avformat_open_input(&fmt, path, NULL, NULL);
-    if (ret < 0) {
-        set_av_err("failed to open media", ret);
-        return NULL;
-    }
-    ret = avformat_find_stream_info(fmt, NULL);
-    if (ret < 0) {
-        set_av_err("failed to find stream info", ret);
-        avformat_close_input(&fmt);
-        return NULL;
-    }
+    AVFormatContext *fmt = open_input(path, "failed to open the file");
+    if (fmt == NULL) return NULL;
     if (hdr != NULL) {
         memset(hdr, 0, sizeof(*hdr));
         copy_cstr(hdr->format_name, sizeof(hdr->format_name), fmt->iformat ? fmt->iformat->name : "");
@@ -112,19 +222,11 @@ bool kmed_probe_stream(kmed_probe *p, int32_t idx, kmed_stream_info *out) {
     copy_cstr(out->codec_name, sizeof(out->codec_name), desc ? desc->name : "unknown");
     out->width = par->width;
     out->height = par->height;
-    if (st->avg_frame_rate.den > 0 && st->avg_frame_rate.num > 0) {
-        out->fps = av_q2d(st->avg_frame_rate);
-    } else if (st->r_frame_rate.den > 0 && st->r_frame_rate.num > 0) {
-        out->fps = av_q2d(st->r_frame_rate);
-    }
+    out->fps = par->codec_type == AVMEDIA_TYPE_VIDEO ? fps_of(st) : 0.0;
     out->sample_rate = par->sample_rate;
     out->channels = par->ch_layout.nb_channels;
     out->bit_rate = par->bit_rate;
-    if (st->duration != AV_NOPTS_VALUE) {
-        out->duration_sec = (double)st->duration * av_q2d(st->time_base);
-    } else if (p->fmt->duration != AV_NOPTS_VALUE) {
-        out->duration_sec = (double)p->fmt->duration / (double)AV_TIME_BASE;
-    }
+    out->duration_sec = duration_of(p->fmt, st);
     return true;
 }
 
@@ -140,6 +242,8 @@ struct kmed_video_reader {
     struct SwsContext *sws;
     AVPacket *pkt;
     AVFrame *frame;
+    /* The newest frame that came too early, see `kmed_vreader_next`. */
+    AVFrame *early;
     int stream_idx;
     int out_w;
     int out_h;
@@ -148,184 +252,127 @@ struct kmed_video_reader {
 };
 
 kmed_video_reader *kmed_vreader_open(const char *path, int32_t out_w, int32_t out_h) {
-    AVFormatContext *fmt = NULL;
-    int ret = avformat_open_input(&fmt, path, NULL, NULL);
-    if (ret < 0) {
-        set_av_err("failed to open video", ret);
-        return NULL;
-    }
-    ret = avformat_find_stream_info(fmt, NULL);
-    if (ret < 0) {
-        set_av_err("failed to read stream info", ret);
-        avformat_close_input(&fmt);
-        return NULL;
-    }
-    int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-    if (vidx < 0) {
-        set_err("no video stream found");
-        avformat_close_input(&fmt);
-        return NULL;
-    }
-    AVStream *st = fmt->streams[vidx];
-    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
-    if (codec == NULL) {
-        set_err("no decoder available for video codec");
-        avformat_close_input(&fmt);
-        return NULL;
-    }
-    AVCodecContext *dec = avcodec_alloc_context3(codec);
-    if (dec == NULL) {
-        set_err("out of memory allocating decoder");
-        avformat_close_input(&fmt);
-        return NULL;
-    }
-    ret = avcodec_parameters_to_context(dec, st->codecpar);
-    if (ret < 0 || (ret = avcodec_open2(dec, codec, NULL)) < 0) {
-        set_av_err("failed to open video decoder", ret);
-        avcodec_free_context(&dec);
-        avformat_close_input(&fmt);
-        return NULL;
-    }
-
-    int tw = out_w > 0 ? out_w : dec->width;
-    int th = out_h > 0 ? out_h : dec->height;
     kmed_video_reader *r = (kmed_video_reader *)calloc(1, sizeof(kmed_video_reader));
     if (r == NULL) {
-        avcodec_free_context(&dec);
-        avformat_close_input(&fmt);
         set_err("out of memory");
         return NULL;
     }
-    r->fmt = fmt;
-    r->dec = dec;
-    r->stream_idx = vidx;
-    r->out_w = tw;
-    r->out_h = th;
+    r->fmt = open_input(path, "failed to open the video");
+    if (r->fmt != NULL) r->dec = open_decoder(r->fmt, AVMEDIA_TYPE_VIDEO, &r->stream_idx, "there is no video in the file");
+    if (r->dec == NULL) {
+        kmed_vreader_close(r);
+        return NULL;
+    }
+    r->out_w = out_w > 0 ? out_w : r->dec->width;
+    r->out_h = out_h > 0 ? out_h : r->dec->height;
+    if (r->out_w <= 0 || r->out_h <= 0) {
+        set_err("the file doesn't say how large the video is, so give a width and a height");
+        kmed_vreader_close(r);
+        return NULL;
+    }
+    if ((int64_t)r->out_w * r->out_h > MOST_PIXELS) {
+        set_err("a frame has too many pixels, the limit is 100 million");
+        kmed_vreader_close(r);
+        return NULL;
+    }
     r->pkt = av_packet_alloc();
     r->frame = av_frame_alloc();
-    copy_cstr(r->codec_name, sizeof(r->codec_name), codec->name);
+    r->early = av_frame_alloc();
+    if (r->pkt == NULL || r->frame == NULL || r->early == NULL) {
+        set_err("out of memory");
+        kmed_vreader_close(r);
+        return NULL;
+    }
+    copy_cstr(r->codec_name, sizeof(r->codec_name), r->dec->codec->name);
     return r;
 }
 
 void kmed_vreader_close(kmed_video_reader *r) {
     if (r == NULL) return;
-    if (r->sws != NULL) sws_freeContext(r->sws);
-    if (r->frame != NULL) av_frame_free(&r->frame);
-    if (r->pkt != NULL) av_packet_free(&r->pkt);
-    if (r->dec != NULL) avcodec_free_context(&r->dec);
-    if (r->fmt != NULL) avformat_close_input(&r->fmt);
+    sws_freeContext(r->sws);
+    av_frame_free(&r->frame);
+    av_frame_free(&r->early);
+    av_packet_free(&r->pkt);
+    avcodec_free_context(&r->dec);
+    avformat_close_input(&r->fmt);
     free(r);
 }
 
-int32_t kmed_vreader_width(kmed_video_reader *r) { return r ? r->out_w : 0; }
-int32_t kmed_vreader_height(kmed_video_reader *r) { return r ? r->out_h : 0; }
-const char *kmed_vreader_codec(kmed_video_reader *r) { return r ? r->codec_name : ""; }
-
-double kmed_vreader_fps(kmed_video_reader *r) {
-    if (r == NULL) return 0.0;
-    AVStream *st = r->fmt->streams[r->stream_idx];
-    if (st->avg_frame_rate.den > 0 && st->avg_frame_rate.num > 0) return av_q2d(st->avg_frame_rate);
-    if (st->r_frame_rate.den > 0 && st->r_frame_rate.num > 0) return av_q2d(st->r_frame_rate);
-    return 0.0;
-}
-
-double kmed_vreader_duration(kmed_video_reader *r) {
-    if (r == NULL) return 0.0;
-    AVStream *st = r->fmt->streams[r->stream_idx];
-    if (st->duration != AV_NOPTS_VALUE) return (double)st->duration * av_q2d(st->time_base);
-    if (r->fmt->duration != AV_NOPTS_VALUE) return (double)r->fmt->duration / (double)AV_TIME_BASE;
-    return 0.0;
-}
+int32_t kmed_vreader_width(kmed_video_reader *r) { return r->out_w; }
+int32_t kmed_vreader_height(kmed_video_reader *r) { return r->out_h; }
+const char *kmed_vreader_codec(kmed_video_reader *r) { return r->codec_name; }
+double kmed_vreader_fps(kmed_video_reader *r) { return fps_of(r->fmt->streams[r->stream_idx]); }
+double kmed_vreader_duration(kmed_video_reader *r) { return duration_of(r->fmt, r->fmt->streams[r->stream_idx]); }
 
 bool kmed_vreader_seek(kmed_video_reader *r, double sec) {
-    if (r == NULL) return false;
-    if (sec < 0.0) sec = 0.0;
+    /* This way around, a nan is 0 too. */
+    if (!(sec > 0.0)) sec = 0.0;
+    if (sec > 1e9) sec = 1e9;
     int64_t ts = (int64_t)(sec * (double)AV_TIME_BASE);
     int ret = av_seek_frame(r->fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
     if (ret < 0) {
-        set_av_err("seek failed", ret);
+        set_av_err("failed to go to that time", ret);
         return false;
     }
     avcodec_flush_buffers(r->dec);
+    av_frame_unref(r->early);
     r->eof_sent = false;
     return true;
 }
 
-int32_t kmed_vreader_next(kmed_video_reader *r, uint8_t *rgba_out, size_t rgba_cap, double *pts_sec) {
-    if (r == NULL || rgba_out == NULL) {
-        set_err("invalid reader or buffer");
-        return -1;
-    }
-    size_t need = (size_t)r->out_w * (size_t)r->out_h * 4;
-    if (rgba_cap < need) {
-        set_err("output RGBA buffer too small");
-        return -1;
-    }
+static double seconds_of(kmed_video_reader *r, const AVFrame *frame) {
+    int64_t pts = frame->best_effort_timestamp;
+    return pts != AV_NOPTS_VALUE ? (double)pts * av_q2d(r->fmt->streams[r->stream_idx]->time_base) : 0.0;
+}
 
+int32_t kmed_vreader_next(kmed_video_reader *r, double from_sec) {
+    av_frame_unref(r->frame);
     while (1) {
         int ret = avcodec_receive_frame(r->dec, r->frame);
         if (ret == 0) {
-            if (r->sws == NULL) {
-                r->sws = sws_getContext(
-                    r->frame->width, r->frame->height, (enum AVPixelFormat)r->frame->format,
-                    r->out_w, r->out_h, AV_PIX_FMT_RGBA,
-                    SWS_BILINEAR, NULL, NULL, NULL
-                );
-                if (r->sws == NULL) {
-                    set_err("failed to create swscale context");
-                    return -1;
-                }
+            if (seconds_of(r, r->frame) < from_sec) {
+                av_frame_unref(r->early);
+                av_frame_move_ref(r->early, r->frame);
+                continue;
             }
-            uint8_t *dst_data[4] = {rgba_out, NULL, NULL, NULL};
-            int dst_linesize[4] = {r->out_w * 4, 0, 0, 0};
-            sws_scale(
-                r->sws,
-                (const uint8_t *const *)r->frame->data,
-                r->frame->linesize,
-                0,
-                r->frame->height,
-                dst_data,
-                dst_linesize
-            );
-            AVStream *st = r->fmt->streams[r->stream_idx];
-            int64_t pts = r->frame->best_effort_timestamp;
-            if (pts_sec != NULL) {
-                *pts_sec = pts != AV_NOPTS_VALUE ? (double)pts * av_q2d(st->time_base) : 0.0;
-            }
-            av_frame_unref(r->frame);
+            av_frame_unref(r->early);
             return 1;
         }
-        if (ret == AVERROR_EOF) {
-            return 0;
+        if (ret == AVERROR_EOF || (ret == AVERROR(EAGAIN) && r->eof_sent)) {
+            if (r->early->buf[0] == NULL) return 0;
+            av_frame_move_ref(r->frame, r->early);
+            return 1;
         }
         if (ret != AVERROR(EAGAIN)) {
-            set_av_err("video decode error", ret);
+            set_av_err("failed to decode a frame", ret);
             return -1;
         }
-
-        if (r->eof_sent) {
-            return 0;
-        }
-
-        int got_pkt = 0;
-        while ((ret = av_read_frame(r->fmt, r->pkt)) >= 0) {
-            if (r->pkt->stream_index == r->stream_idx) {
-                ret = avcodec_send_packet(r->dec, r->pkt);
-                av_packet_unref(r->pkt);
-                if (ret < 0 && ret != AVERROR(EAGAIN)) {
-                    set_av_err("send packet failed", ret);
-                    return -1;
-                }
-                got_pkt = 1;
-                break;
-            }
-            av_packet_unref(r->pkt);
-        }
-        if (!got_pkt) {
-            r->eof_sent = true;
-            avcodec_send_packet(r->dec, NULL);
-        }
+        if (feed(r->fmt, r->dec, r->pkt, r->stream_idx, &r->eof_sent) < 0) return -1;
     }
+}
+
+bool kmed_vreader_take(kmed_video_reader *r, uint8_t *rgba, double *pts_sec) {
+    AVFrame *frame = r->frame;
+    /* The size and the format can change in the middle of a video. This only makes a new scaler then. */
+    r->sws = sws_getCachedContext(
+        r->sws, frame->width, frame->height, (enum AVPixelFormat)frame->format,
+        r->out_w, r->out_h, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL
+    );
+    if (r->sws == NULL) {
+        set_err("this kind of pixels can't be changed to RGBA");
+        av_frame_unref(frame);
+        return false;
+    }
+    uint8_t *planes[4] = {rgba, NULL, NULL, NULL};
+    int steps[4] = {r->out_w * 4, 0, 0, 0};
+    int rows = sws_scale(r->sws, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height, planes, steps);
+    *pts_sec = seconds_of(r, frame);
+    av_frame_unref(frame);
+    if (rows != r->out_h) {
+        set_err("failed to change a frame to RGBA");
+        return false;
+    }
+    return true;
 }
 
 struct kmed_audio_reader {
@@ -334,205 +381,166 @@ struct kmed_audio_reader {
     SwrContext *swr;
     AVPacket *pkt;
     AVFrame *frame;
+    float *samples;
+    int64_t room;
+    /* What the resampler was made for. It can change in the middle of a file. */
+    AVChannelLayout in_layout;
+    enum AVSampleFormat in_format;
+    int in_rate;
     int stream_idx;
     int out_rate;
     int out_channels;
+    /* There is a decoded frame that hasn't been resampled yet. */
+    bool has_frame;
     bool eof_sent;
     char codec_name[64];
 };
 
-kmed_audio_reader *kmed_areader_open(const char *path, int32_t target_rate, int32_t target_channels) {
-    AVFormatContext *fmt = NULL;
-    int ret = avformat_open_input(&fmt, path, NULL, NULL);
-    if (ret < 0) {
-        set_av_err("failed to open audio", ret);
-        return NULL;
-    }
-    ret = avformat_find_stream_info(fmt, NULL);
-    if (ret < 0) {
-        set_av_err("failed to read audio stream info", ret);
-        avformat_close_input(&fmt);
-        return NULL;
-    }
-    int aidx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
-    if (aidx < 0) {
-        set_err("no audio stream found");
-        avformat_close_input(&fmt);
-        return NULL;
-    }
-    AVStream *st = fmt->streams[aidx];
-    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
-    if (codec == NULL) {
-        set_err("no decoder available for audio codec");
-        avformat_close_input(&fmt);
-        return NULL;
-    }
-    AVCodecContext *dec = avcodec_alloc_context3(codec);
-    if (dec == NULL) {
-        avformat_close_input(&fmt);
+static bool make_resampler(kmed_audio_reader *r, const AVChannelLayout *layout, enum AVSampleFormat format, int rate) {
+    AVChannelLayout from = {0};
+    AVChannelLayout to = {0};
+    /* Some files only say how many channels there are. */
+    if (layout->order == AV_CHANNEL_ORDER_UNSPEC) av_channel_layout_default(&from, layout->nb_channels);
+    else if (av_channel_layout_copy(&from, layout) < 0) {
         set_err("out of memory");
-        return NULL;
+        return false;
     }
-    ret = avcodec_parameters_to_context(dec, st->codecpar);
-    if (ret < 0 || (ret = avcodec_open2(dec, codec, NULL)) < 0) {
-        set_av_err("failed to open audio decoder", ret);
-        avcodec_free_context(&dec);
-        avformat_close_input(&fmt);
-        return NULL;
+    av_channel_layout_default(&to, r->out_channels);
+    swr_free(&r->swr);
+    int ret = swr_alloc_set_opts2(&r->swr, &to, AV_SAMPLE_FMT_FLT, r->out_rate, &from, format, rate, 0, NULL);
+    if (ret >= 0) ret = swr_init(r->swr);
+    av_channel_layout_uninit(&from);
+    av_channel_layout_uninit(&to);
+    if (ret >= 0) ret = av_channel_layout_copy(&r->in_layout, layout);
+    if (ret < 0) {
+        set_av_err("failed to set up the change of the sample rate", ret);
+        return false;
     }
+    r->in_format = format;
+    r->in_rate = rate;
+    return true;
+}
 
-    int out_rate = target_rate > 0 ? target_rate : dec->sample_rate;
-    int out_ch = target_channels > 0 ? target_channels : dec->ch_layout.nb_channels;
-    AVChannelLayout out_layout = {0};
-    av_channel_layout_default(&out_layout, out_ch);
-
-    SwrContext *swr = NULL;
-    ret = swr_alloc_set_opts2(
-        &swr,
-        &out_layout, AV_SAMPLE_FMT_FLT, out_rate,
-        &dec->ch_layout, dec->sample_fmt, dec->sample_rate,
-        0, NULL
-    );
-    av_channel_layout_uninit(&out_layout);
-    if (ret < 0 || (ret = swr_init(swr)) < 0) {
-        set_av_err("failed to init audio resampler", ret);
-        if (swr != NULL) swr_free(&swr);
-        avcodec_free_context(&dec);
-        avformat_close_input(&fmt);
-        return NULL;
-    }
-
+kmed_audio_reader *kmed_areader_open(const char *path, int32_t target_rate, int32_t target_channels) {
     kmed_audio_reader *r = (kmed_audio_reader *)calloc(1, sizeof(kmed_audio_reader));
     if (r == NULL) {
-        swr_free(&swr);
-        avcodec_free_context(&dec);
-        avformat_close_input(&fmt);
         set_err("out of memory");
         return NULL;
     }
-    r->fmt = fmt;
-    r->dec = dec;
-    r->swr = swr;
-    r->stream_idx = aidx;
-    r->out_rate = out_rate;
-    r->out_channels = out_ch;
+    r->fmt = open_input(path, "failed to open the audio");
+    if (r->fmt != NULL) r->dec = open_decoder(r->fmt, AVMEDIA_TYPE_AUDIO, &r->stream_idx, "there is no audio in the file");
+    if (r->dec == NULL) {
+        kmed_areader_close(r);
+        return NULL;
+    }
+    r->out_rate = target_rate > 0 ? target_rate : r->dec->sample_rate;
+    r->out_channels = target_channels > 0 ? target_channels : r->dec->ch_layout.nb_channels;
+    if (r->out_rate <= 0 || r->out_rate > MOST_RATE || r->out_channels <= 0 || r->out_channels > MOST_CHANNELS ||
+        r->dec->sample_rate <= 0) {
+        set_err("the file has an impossible sample rate or number of channels");
+        kmed_areader_close(r);
+        return NULL;
+    }
     r->pkt = av_packet_alloc();
     r->frame = av_frame_alloc();
-    copy_cstr(r->codec_name, sizeof(r->codec_name), codec->name);
+    if (r->pkt == NULL || r->frame == NULL) {
+        set_err("out of memory");
+        kmed_areader_close(r);
+        return NULL;
+    }
+    if (!make_resampler(r, &r->dec->ch_layout, r->dec->sample_fmt, r->dec->sample_rate)) {
+        kmed_areader_close(r);
+        return NULL;
+    }
+    copy_cstr(r->codec_name, sizeof(r->codec_name), r->dec->codec->name);
     return r;
 }
 
 void kmed_areader_close(kmed_audio_reader *r) {
     if (r == NULL) return;
-    if (r->swr != NULL) swr_free(&r->swr);
-    if (r->frame != NULL) av_frame_free(&r->frame);
-    if (r->pkt != NULL) av_packet_free(&r->pkt);
-    if (r->dec != NULL) avcodec_free_context(&r->dec);
-    if (r->fmt != NULL) avformat_close_input(&r->fmt);
+    swr_free(&r->swr);
+    av_channel_layout_uninit(&r->in_layout);
+    av_frame_free(&r->frame);
+    av_packet_free(&r->pkt);
+    avcodec_free_context(&r->dec);
+    avformat_close_input(&r->fmt);
+    free(r->samples);
     free(r);
 }
 
-int32_t kmed_areader_sample_rate(kmed_audio_reader *r) { return r ? r->out_rate : 0; }
-int32_t kmed_areader_channels(kmed_audio_reader *r) { return r ? r->out_channels : 0; }
-const char *kmed_areader_codec(kmed_audio_reader *r) { return r ? r->codec_name : ""; }
+int32_t kmed_areader_sample_rate(kmed_audio_reader *r) { return r->out_rate; }
+int32_t kmed_areader_channels(kmed_audio_reader *r) { return r->out_channels; }
+const char *kmed_areader_codec(kmed_audio_reader *r) { return r->codec_name; }
+double kmed_areader_duration(kmed_audio_reader *r) { return duration_of(r->fmt, r->fmt->streams[r->stream_idx]); }
 
-double kmed_areader_duration(kmed_audio_reader *r) {
-    if (r == NULL) return 0.0;
-    AVStream *st = r->fmt->streams[r->stream_idx];
-    if (st->duration != AV_NOPTS_VALUE) return (double)st->duration * av_q2d(st->time_base);
-    if (r->fmt->duration != AV_NOPTS_VALUE) return (double)r->fmt->duration / (double)AV_TIME_BASE;
-    return 0.0;
-}
-
-int32_t kmed_areader_next(kmed_audio_reader *r, float **out_samples) {
-    if (r == NULL || out_samples == NULL) return -1;
-    *out_samples = NULL;
-
-    while (1) {
-        int ret = avcodec_receive_frame(r->dec, r->frame);
-        if (ret == 0) {
-            int64_t delay = swr_get_delay(r->swr, r->dec->sample_rate);
-            int max_out = (int)av_rescale_rnd(
-                delay + r->frame->nb_samples, r->out_rate, r->dec->sample_rate, AV_ROUND_UP
-            );
-            if (max_out < 1) max_out = 1;
-            float *buf = (float *)malloc((size_t)max_out * (size_t)r->out_channels * sizeof(float));
-            if (buf == NULL) {
-                av_frame_unref(r->frame);
-                set_err("out of memory");
-                return -1;
-            }
-            uint8_t *out_planes[1] = {(uint8_t *)buf};
-            int converted = swr_convert(
-                r->swr,
-                out_planes,
-                max_out,
-                (const uint8_t **)r->frame->extended_data,
-                r->frame->nb_samples
-            );
-            av_frame_unref(r->frame);
-            if (converted < 0) {
-                free(buf);
-                set_av_err("audio resample error", converted);
-                return -1;
-            }
-            if (converted == 0) {
-                free(buf);
-                continue;
-            }
-            *out_samples = buf;
-            return converted * r->out_channels;
-        }
-        if (ret == AVERROR_EOF) {
-            /* Flush any remaining samples in swr */
-            int max_out = (int)swr_get_out_samples(r->swr, 0);
-            if (max_out > 0) {
-                float *buf = (float *)malloc((size_t)max_out * (size_t)r->out_channels * sizeof(float));
-                if (buf != NULL) {
-                    uint8_t *out_planes[1] = {(uint8_t *)buf};
-                    int got = swr_convert(r->swr, out_planes, max_out, NULL, 0);
-                    if (got > 0) {
-                        *out_samples = buf;
-                        return got * r->out_channels;
-                    }
-                    free(buf);
-                }
-            }
-            return 0;
-        }
-        if (ret != AVERROR(EAGAIN)) {
-            set_av_err("audio decode error", ret);
+/* Resamples `frame`, or without one what the resampler still holds. Gives how many numbers are in `r->samples`, or -1. */
+static int32_t resample(kmed_audio_reader *r, const AVFrame *frame) {
+    int most = swr_get_out_samples(r->swr, frame != NULL ? frame->nb_samples : 0);
+    if (most < 0) {
+        set_av_err("failed to change the sample rate", most);
+        return -1;
+    }
+    if (most == 0) return 0;
+    int64_t needed = (int64_t)most * r->out_channels;
+    if (needed > INT32_MAX / 4) {
+        set_err("too many samples in one piece");
+        return -1;
+    }
+    if (needed > r->room) {
+        float *more = (float *)realloc(r->samples, (size_t)needed * sizeof(float));
+        if (more == NULL) {
+            set_err("out of memory");
             return -1;
         }
-        if (r->eof_sent) return 0;
+        r->samples = more;
+        r->room = needed;
+    }
+    uint8_t *planes[1] = {(uint8_t *)r->samples};
+    int got = swr_convert(
+        r->swr, planes, most,
+        frame != NULL ? (const uint8_t **)frame->extended_data : NULL, frame != NULL ? frame->nb_samples : 0
+    );
+    if (got < 0) {
+        set_av_err("failed to change the sample rate", got);
+        return -1;
+    }
+    return got * r->out_channels;
+}
 
-        int got_pkt = 0;
-        while ((ret = av_read_frame(r->fmt, r->pkt)) >= 0) {
-            if (r->pkt->stream_index == r->stream_idx) {
-                ret = avcodec_send_packet(r->dec, r->pkt);
-                av_packet_unref(r->pkt);
-                if (ret < 0 && ret != AVERROR(EAGAIN)) {
-                    set_av_err("audio send packet failed", ret);
+int32_t kmed_areader_next(kmed_audio_reader *r) {
+    while (1) {
+        if (r->has_frame) {
+            bool is_same = r->frame->format == r->in_format && r->frame->sample_rate == r->in_rate &&
+                           av_channel_layout_compare(&r->frame->ch_layout, &r->in_layout) == 0;
+            if (!is_same) {
+                /* First what is left of the part before. The frame stays for the next call. */
+                int32_t rest = resample(r, NULL);
+                if (rest != 0) return rest;
+                if (!make_resampler(r, &r->frame->ch_layout, (enum AVSampleFormat)r->frame->format, r->frame->sample_rate)) {
                     return -1;
                 }
-                got_pkt = 1;
-                break;
             }
-            av_packet_unref(r->pkt);
+            int32_t got = resample(r, r->frame);
+            av_frame_unref(r->frame);
+            r->has_frame = false;
+            if (got != 0) return got;
         }
-        if (!got_pkt) {
-            r->eof_sent = true;
-            avcodec_send_packet(r->dec, NULL);
+        int ret = avcodec_receive_frame(r->dec, r->frame);
+        if (ret == 0) {
+            r->has_frame = true;
+            continue;
         }
+        if (ret == AVERROR_EOF || (ret == AVERROR(EAGAIN) && r->eof_sent)) return resample(r, NULL);
+        if (ret != AVERROR(EAGAIN)) {
+            set_av_err("failed to decode the audio", ret);
+            return -1;
+        }
+        if (feed(r->fmt, r->dec, r->pkt, r->stream_idx, &r->eof_sent) < 0) return -1;
     }
 }
 
-void kmed_free_floats(float *ptr) {
-    if (ptr != NULL) free(ptr);
-}
-
-float kmed_get_float(const float *arr, size_t idx) {
-    return arr ? arr[idx] : 0.0f;
+void kmed_areader_take(kmed_audio_reader *r, float *out, size_t count) {
+    memcpy(out, r->samples, count * sizeof(float));
 }
 
 struct kmed_video_writer {
@@ -545,7 +553,8 @@ struct kmed_video_writer {
     int width;
     int height;
     int64_t next_pts;
-    bool finished;
+    bool is_open;
+    bool is_whole;
 };
 
 static bool drain_writer_packets(kmed_video_writer *w) {
@@ -578,135 +587,78 @@ kmed_video_writer *kmed_vwriter_create(
     int64_t bit_rate,
     int32_t gop_size
 ) {
-    if (width <= 0 || height <= 0 || fps <= 0) {
-        set_err("width, height, and fps must be positive");
+    const AVCodec *codec = codec_name[0] != '\0' ? avcodec_find_encoder_by_name(codec_name) : avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+    if (codec == NULL || codec->type != AVMEDIA_TYPE_VIDEO) {
+        snprintf(g_last_err, sizeof(g_last_err), "this FFmpeg has no video encoder '%s'", codec_name[0] != '\0' ? codec_name : "mpeg4");
         return NULL;
     }
-
-    AVFormatContext *fmt = NULL;
-    int ret = avformat_alloc_output_context2(&fmt, NULL, NULL, path);
-    if (ret < 0 || fmt == NULL) {
-        set_av_err("could not allocate output format context", ret);
-        return NULL;
-    }
-
-    const AVCodec *codec = NULL;
-    if (codec_name != NULL && codec_name[0] != '\0') {
-        codec = avcodec_find_encoder_by_name(codec_name);
-    }
-    if (codec == NULL) {
-        codec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
-    }
-    if (codec == NULL) {
-        codec = avcodec_find_encoder(AV_CODEC_ID_H264);
-    }
-    if (codec == NULL) {
-        set_err("no video encoder found");
-        avformat_free_context(fmt);
-        return NULL;
-    }
-
-    AVStream *st = avformat_new_stream(fmt, NULL);
-    if (st == NULL) {
-        set_err("failed to create output stream");
-        avformat_free_context(fmt);
-        return NULL;
-    }
-
-    AVCodecContext *enc = avcodec_alloc_context3(codec);
-    if (enc == NULL) {
-        set_err("failed to allocate encoder context");
-        avformat_free_context(fmt);
-        return NULL;
-    }
-    enc->width = width;
-    enc->height = height;
-    enc->time_base = (AVRational){1, fps};
-    enc->framerate = (AVRational){fps, 1};
-    enc->pix_fmt = AV_PIX_FMT_YUV420P;
-    enc->bit_rate = bit_rate > 0 ? bit_rate : 1000000;
-    enc->gop_size = gop_size > 0 ? gop_size : 12;
-    if (fmt->oformat->flags & AVFMT_GLOBALHEADER) {
-        enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    }
-
-    ret = avcodec_open2(enc, codec, NULL);
-    if (ret < 0) {
-        set_av_err("failed to open video encoder", ret);
-        avcodec_free_context(&enc);
-        avformat_free_context(fmt);
-        return NULL;
-    }
-
-    ret = avcodec_parameters_from_context(st->codecpar, enc);
-    if (ret < 0) {
-        set_av_err("failed to copy encoder params", ret);
-        avcodec_free_context(&enc);
-        avformat_free_context(fmt);
-        return NULL;
-    }
-    st->time_base = enc->time_base;
-    st->avg_frame_rate = enc->framerate;
-
-    if (!(fmt->oformat->flags & AVFMT_NOFILE)) {
-        ret = avio_open(&fmt->pb, path, AVIO_FLAG_WRITE);
-        if (ret < 0) {
-            set_av_err("failed to open output video file", ret);
-            avcodec_free_context(&enc);
-            avformat_free_context(fmt);
-            return NULL;
-        }
-    }
-
-    ret = avformat_write_header(fmt, NULL);
-    if (ret < 0) {
-        set_av_err("failed to write video header", ret);
-        if (!(fmt->oformat->flags & AVFMT_NOFILE)) avio_closep(&fmt->pb);
-        avcodec_free_context(&enc);
-        avformat_free_context(fmt);
-        return NULL;
-    }
-
-    AVFrame *frame = av_frame_alloc();
-    frame->format = enc->pix_fmt;
-    frame->width = width;
-    frame->height = height;
-    ret = av_frame_get_buffer(frame, 0);
-    if (ret < 0) {
-        set_av_err("failed to allocate video frame buffer", ret);
-        av_frame_free(&frame);
-        if (!(fmt->oformat->flags & AVFMT_NOFILE)) avio_closep(&fmt->pb);
-        avcodec_free_context(&enc);
-        avformat_free_context(fmt);
-        return NULL;
-    }
-
-    struct SwsContext *sws = sws_getContext(
-        width, height, AV_PIX_FMT_RGBA,
-        width, height, enc->pix_fmt,
-        SWS_BILINEAR, NULL, NULL, NULL
-    );
-
     kmed_video_writer *w = (kmed_video_writer *)calloc(1, sizeof(kmed_video_writer));
-    w->fmt = fmt;
-    w->stream = st;
-    w->enc = enc;
-    w->sws = sws;
-    w->frame = frame;
-    w->pkt = av_packet_alloc();
+    char *url = file_url(path);
+    if (w == NULL || url == NULL) {
+        set_err("out of memory");
+        free(url);
+        free(w);
+        return NULL;
+    }
     w->width = width;
     w->height = height;
+    const char *failed = "failed to find a format for the name of the file";
+    int ret = avformat_alloc_output_context2(&w->fmt, NULL, NULL, url);
+    if (ret < 0) goto fail;
+    failed = "out of memory";
+    ret = AVERROR(ENOMEM);
+    w->stream = avformat_new_stream(w->fmt, NULL);
+    w->enc = avcodec_alloc_context3(codec);
+    w->frame = av_frame_alloc();
+    w->pkt = av_packet_alloc();
+    if (w->stream == NULL || w->enc == NULL || w->frame == NULL || w->pkt == NULL) goto fail;
+    w->enc->width = width;
+    w->enc->height = height;
+    w->enc->time_base = (AVRational){1, fps};
+    w->enc->framerate = (AVRational){fps, 1};
+    w->enc->pix_fmt = AV_PIX_FMT_YUV420P;
+    w->enc->bit_rate = bit_rate;
+    w->enc->gop_size = gop_size;
+    if (w->fmt->oformat->flags & AVFMT_GLOBALHEADER) w->enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    failed = "the encoder doesn't take these settings";
+    if ((ret = avcodec_open2(w->enc, codec, NULL)) < 0) goto fail;
+    if ((ret = avcodec_parameters_from_context(w->stream->codecpar, w->enc)) < 0) goto fail;
+    w->stream->time_base = w->enc->time_base;
+    w->stream->avg_frame_rate = w->enc->framerate;
+    w->frame->format = w->enc->pix_fmt;
+    w->frame->width = width;
+    w->frame->height = height;
+    failed = "failed to get memory for a frame";
+    if ((ret = av_frame_get_buffer(w->frame, 0)) < 0) goto fail;
+    w->sws = sws_getContext(
+        width, height, AV_PIX_FMT_RGBA, width, height, w->enc->pix_fmt, SWS_BILINEAR, NULL, NULL, NULL
+    );
+    ret = AVERROR(ENOMEM);
+    if (w->sws == NULL) goto fail;
+    /* Last, so that wrong settings don't empty a file that is there already. */
+    failed = "failed to open the new file";
+    if (!(w->fmt->oformat->flags & AVFMT_NOFILE) && (ret = avio_open(&w->fmt->pb, url, AVIO_FLAG_WRITE)) < 0) goto fail;
+    failed = "this format can't hold such a video";
+    if ((ret = avformat_write_header(w->fmt, NULL)) < 0) goto fail;
+    w->is_open = true;
+    free(url);
     return w;
+
+fail:
+    set_av_err(failed, ret);
+    free(url);
+    kmed_vwriter_close(w);
+    return NULL;
 }
 
 bool kmed_vwriter_write_rgba(kmed_video_writer *w, const uint8_t *rgba, size_t len) {
-    if (w == NULL || w->finished) {
-        set_err("video writer is closed or already finished");
+    if (!w->is_open) {
+        set_err("the video is finished already, or it has failed before");
         return false;
     }
     size_t need = (size_t)w->width * (size_t)w->height * 4;
     if (len != need) {
-        set_err("RGBA frame byte length does not match width * height * 4");
+        set_err("a frame needs exactly width * height * 4 bytes");
         return false;
     }
     int ret = av_frame_make_writable(w->frame);
@@ -716,7 +668,10 @@ bool kmed_vwriter_write_rgba(kmed_video_writer *w, const uint8_t *rgba, size_t l
     }
     const uint8_t *src_planes[4] = {rgba, NULL, NULL, NULL};
     int src_linesize[4] = {w->width * 4, 0, 0, 0};
-    sws_scale(w->sws, src_planes, src_linesize, 0, w->height, w->frame->data, w->frame->linesize);
+    if (sws_scale(w->sws, src_planes, src_linesize, 0, w->height, w->frame->data, w->frame->linesize) != w->height) {
+        set_err("failed to change a frame from RGBA");
+        return false;
+    }
     w->frame->pts = w->next_pts++;
     w->frame->duration = 1;
     ret = avcodec_send_frame(w->enc, w->frame);
@@ -728,193 +683,116 @@ bool kmed_vwriter_write_rgba(kmed_video_writer *w, const uint8_t *rgba, size_t l
 }
 
 bool kmed_vwriter_finish(kmed_video_writer *w) {
-    if (w == NULL) return false;
-    if (w->finished) return true;
-    w->finished = true;
-    avcodec_send_frame(w->enc, NULL);
-    if (!drain_writer_packets(w)) return false;
-    int ret = av_write_trailer(w->fmt);
+    if (!w->is_open) {
+        set_err(w->is_whole ? "the video is finished already" : "the video has failed before, so its file isn't complete");
+        return w->is_whole;
+    }
+    w->is_open = false;
+    int ret = avcodec_send_frame(w->enc, NULL);
     if (ret < 0) {
-        set_av_err("write trailer failed", ret);
+        set_av_err("failed to encode the end of the video", ret);
         return false;
     }
+    if (!drain_writer_packets(w)) return false;
+    ret = av_write_trailer(w->fmt);
+    /* The last bytes only go to the file here, and a full disk shows here. */
+    if (!(w->fmt->oformat->flags & AVFMT_NOFILE)) {
+        int closed = avio_closep(&w->fmt->pb);
+        if (ret >= 0) ret = closed;
+    }
+    if (ret < 0) {
+        set_av_err("failed to write the end of the video", ret);
+        return false;
+    }
+    w->is_whole = true;
     return true;
 }
 
 void kmed_vwriter_close(kmed_video_writer *w) {
     if (w == NULL) return;
-    if (!w->finished) {
-        kmed_vwriter_finish(w);
-    }
-    if (w->sws != NULL) sws_freeContext(w->sws);
-    if (w->frame != NULL) av_frame_free(&w->frame);
-    if (w->pkt != NULL) av_packet_free(&w->pkt);
-    if (w->enc != NULL) avcodec_free_context(&w->enc);
+    if (w->is_open) kmed_vwriter_finish(w);
+    sws_freeContext(w->sws);
+    av_frame_free(&w->frame);
+    av_packet_free(&w->pkt);
+    avcodec_free_context(&w->enc);
     if (w->fmt != NULL) {
-        if (!(w->fmt->oformat->flags & AVFMT_NOFILE) && w->fmt->pb != NULL) {
-            avio_closep(&w->fmt->pb);
-        }
+        if (!(w->fmt->oformat->flags & AVFMT_NOFILE)) avio_closep(&w->fmt->pb);
         avformat_free_context(w->fmt);
     }
     free(w);
 }
 
 bool kmed_remux(const char *src_path, const char *dst_path) {
-    AVFormatContext *in_fmt = NULL;
+    /* The first thing that happens to the new file is that it is emptied. */
+    struct stat from, to;
+    if (stat(src_path, &from) == 0 && stat(dst_path, &to) == 0 && from.st_dev == to.st_dev && from.st_ino == to.st_ino) {
+        set_err("both paths lead to the same file");
+        return false;
+    }
+    AVFormatContext *in_fmt = open_input(src_path, "failed to open the file");
+    if (in_fmt == NULL) return false;
     AVFormatContext *out_fmt = NULL;
-    AVPacket *pkt = NULL;
-    int *stream_map = NULL;
     bool ok = false;
+    /* Reading can find more streams later. Those have no place in the new file. */
+    unsigned count = in_fmt->nb_streams;
+    int *stream_map = (int *)calloc((size_t)count + 1, sizeof(int));
+    AVPacket *pkt = av_packet_alloc();
+    char *url = file_url(dst_path);
+    const char *failed = "out of memory";
+    int ret = AVERROR(ENOMEM);
+    if (stream_map == NULL || pkt == NULL || url == NULL) goto cleanup;
+    failed = "failed to find a format for the name of the new file";
+    if ((ret = avformat_alloc_output_context2(&out_fmt, NULL, NULL, url)) < 0) goto cleanup;
 
-    int ret = avformat_open_input(&in_fmt, src_path, NULL, NULL);
-    if (ret < 0) {
-        set_av_err("remux open input failed", ret);
-        goto cleanup;
-    }
-    ret = avformat_find_stream_info(in_fmt, NULL);
-    if (ret < 0) {
-        set_av_err("remux find stream info failed", ret);
-        goto cleanup;
-    }
-    ret = avformat_alloc_output_context2(&out_fmt, NULL, NULL, dst_path);
-    if (ret < 0 || out_fmt == NULL) {
-        set_av_err("remux alloc output failed", ret);
-        goto cleanup;
-    }
-
-    stream_map = (int *)calloc(in_fmt->nb_streams, sizeof(int));
     int out_idx = 0;
-    for (unsigned i = 0; i < in_fmt->nb_streams; i++) {
-        AVStream *in_st = in_fmt->streams[i];
-        enum AVMediaType t = in_st->codecpar->codec_type;
-        if (t != AVMEDIA_TYPE_VIDEO && t != AVMEDIA_TYPE_AUDIO && t != AVMEDIA_TYPE_SUBTITLE) {
-            stream_map[i] = -1;
+    for (unsigned i = 0; i < count; i++) {
+        AVCodecParameters *par = in_fmt->streams[i]->codecpar;
+        stream_map[i] = -1;
+        if (par->codec_type != AVMEDIA_TYPE_VIDEO && par->codec_type != AVMEDIA_TYPE_AUDIO && par->codec_type != AVMEDIA_TYPE_SUBTITLE) {
             continue;
         }
         AVStream *out_st = avformat_new_stream(out_fmt, NULL);
-        if (out_st == NULL) {
-            set_err("remux failed to create output stream");
-            goto cleanup;
-        }
-        ret = avcodec_parameters_copy(out_st->codecpar, in_st->codecpar);
-        if (ret < 0) {
-            set_av_err("remux copy codec params failed", ret);
-            goto cleanup;
-        }
+        failed = "out of memory";
+        ret = AVERROR(ENOMEM);
+        if (out_st == NULL || (ret = avcodec_parameters_copy(out_st->codecpar, par)) < 0) goto cleanup;
         out_st->codecpar->codec_tag = 0;
         stream_map[i] = out_idx++;
     }
+    failed = "failed to open the new file";
+    if (!(out_fmt->oformat->flags & AVFMT_NOFILE) && (ret = avio_open(&out_fmt->pb, url, AVIO_FLAG_WRITE)) < 0) goto cleanup;
+    failed = "the new format can't hold what is in the file";
+    if ((ret = avformat_write_header(out_fmt, NULL)) < 0) goto cleanup;
 
-    if (!(out_fmt->oformat->flags & AVFMT_NOFILE)) {
-        ret = avio_open(&out_fmt->pb, dst_path, AVIO_FLAG_WRITE);
-        if (ret < 0) {
-            set_av_err("remux open output file failed", ret);
-            goto cleanup;
-        }
-    }
-    ret = avformat_write_header(out_fmt, NULL);
-    if (ret < 0) {
-        set_av_err("remux write header failed", ret);
-        goto cleanup;
-    }
-
-    pkt = av_packet_alloc();
-    while (av_read_frame(in_fmt, pkt) >= 0) {
-        int mapped = stream_map[pkt->stream_index];
-        if (mapped < 0) {
+    while ((ret = av_read_frame(in_fmt, pkt)) >= 0) {
+        int from_idx = pkt->stream_index;
+        if (from_idx < 0 || (unsigned)from_idx >= count || stream_map[from_idx] < 0) {
             av_packet_unref(pkt);
             continue;
         }
-        AVStream *in_st = in_fmt->streams[pkt->stream_index];
-        AVStream *out_st = out_fmt->streams[mapped];
-        pkt->stream_index = mapped;
-        av_packet_rescale_ts(pkt, in_st->time_base, out_st->time_base);
+        pkt->stream_index = stream_map[from_idx];
+        av_packet_rescale_ts(pkt, in_fmt->streams[from_idx]->time_base, out_fmt->streams[pkt->stream_index]->time_base);
         pkt->pos = -1;
         ret = av_interleaved_write_frame(out_fmt, pkt);
         av_packet_unref(pkt);
-        if (ret < 0) {
-            set_av_err("remux write packet failed", ret);
-            goto cleanup;
-        }
+        failed = "failed to write to the new file";
+        if (ret < 0) goto cleanup;
     }
-
-    ret = av_write_trailer(out_fmt);
-    if (ret < 0) {
-        set_av_err("remux write trailer failed", ret);
-        goto cleanup;
-    }
+    failed = "failed to read the file";
+    if (ret != AVERROR_EOF) goto cleanup;
+    failed = "failed to write the end of the new file";
+    if ((ret = av_write_trailer(out_fmt)) < 0) goto cleanup;
+    if (!(out_fmt->oformat->flags & AVFMT_NOFILE) && (ret = avio_closep(&out_fmt->pb)) < 0) goto cleanup;
     ok = true;
 
 cleanup:
-    if (pkt != NULL) av_packet_free(&pkt);
-    if (stream_map != NULL) free(stream_map);
+    if (!ok) set_av_err(failed, ret);
+    av_packet_free(&pkt);
+    free(stream_map);
+    free(url);
     if (out_fmt != NULL) {
-        if (!(out_fmt->oformat->flags & AVFMT_NOFILE) && out_fmt->pb != NULL) {
-            avio_closep(&out_fmt->pb);
-        }
+        if (!(out_fmt->oformat->flags & AVFMT_NOFILE)) avio_closep(&out_fmt->pb);
         avformat_free_context(out_fmt);
     }
-    if (in_fmt != NULL) avformat_close_input(&in_fmt);
+    avformat_close_input(&in_fmt);
     return ok;
-}
-
-static void write_u16_le(FILE *f, uint16_t v) {
-    uint8_t b[2] = {(uint8_t)(v & 0xff), (uint8_t)((v >> 8) & 0xff)};
-    fwrite(b, 1, 2, f);
-}
-
-static void write_u32_le(FILE *f, uint32_t v) {
-    uint8_t b[4] = {
-        (uint8_t)(v & 0xff),
-        (uint8_t)((v >> 8) & 0xff),
-        (uint8_t)((v >> 16) & 0xff),
-        (uint8_t)((v >> 24) & 0xff)
-    };
-    fwrite(b, 1, 4, f);
-}
-
-bool kmed_write_wav_f32(
-    const char *path,
-    int32_t sample_rate,
-    int32_t channels,
-    const float *samples,
-    size_t sample_count
-) {
-    if (sample_rate <= 0 || channels <= 0) {
-        set_err("sample_rate and channels must be positive");
-        return false;
-    }
-    FILE *f = fopen(path, "wb");
-    if (f == NULL) {
-        set_err("failed to open WAV file for writing");
-        return false;
-    }
-    uint32_t data_bytes = (uint32_t)(sample_count * 2);
-    uint32_t riff_size = 36 + data_bytes;
-    uint16_t block_align = (uint16_t)(channels * 2);
-    uint32_t byte_rate = (uint32_t)sample_rate * block_align;
-
-    fwrite("RIFF", 1, 4, f);
-    write_u32_le(f, riff_size);
-    fwrite("WAVE", 1, 4, f);
-    fwrite("fmt ", 1, 4, f);
-    write_u32_le(f, 16);
-    write_u16_le(f, 1); /* PCM */
-    write_u16_le(f, (uint16_t)channels);
-    write_u32_le(f, (uint32_t)sample_rate);
-    write_u32_le(f, byte_rate);
-    write_u16_le(f, block_align);
-    write_u16_le(f, 16); /* bits per sample */
-    fwrite("data", 1, 4, f);
-    write_u32_le(f, data_bytes);
-
-    for (size_t i = 0; i < sample_count; i++) {
-        float s = samples[i];
-        if (s > 1.0f) s = 1.0f;
-        if (s < -1.0f) s = -1.0f;
-        int16_t pcm = (int16_t)(s * 32767.0f);
-        write_u16_le(f, (uint16_t)pcm);
-    }
-    fclose(f);
-    return true;
 }

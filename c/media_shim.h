@@ -49,8 +49,11 @@ double kmed_vreader_fps(kmed_video_reader *r);
 double kmed_vreader_duration(kmed_video_reader *r);
 const char *kmed_vreader_codec(kmed_video_reader *r);
 bool kmed_vreader_seek(kmed_video_reader *r, double sec);
-/* Returns: 1 = frame decoded, 0 = EOF, -1 = error */
-int32_t kmed_vreader_next(kmed_video_reader *r, uint8_t *rgba_out, size_t rgba_cap, double *pts_sec);
+/* Decodes the next frame. 1 = there is one, 0 = the end, -1 = error. Frames before `from_sec` are left out, except the last one of
+ * the video. */
+int32_t kmed_vreader_next(kmed_video_reader *r, double from_sec);
+/* Writes that frame as RGBA. `rgba` needs 64 bytes more than width * height * 4, because swscale can write behind the last pixel. */
+bool kmed_vreader_take(kmed_video_reader *r, uint8_t *rgba, double *pts_sec);
 
 /* Streaming audio decoder (interleaved float32 PCM via libswresample) */
 kmed_audio_reader *kmed_areader_open(const char *path, int32_t target_rate, int32_t target_channels);
@@ -59,10 +62,9 @@ int32_t kmed_areader_sample_rate(kmed_audio_reader *r);
 int32_t kmed_areader_channels(kmed_audio_reader *r);
 double kmed_areader_duration(kmed_audio_reader *r);
 const char *kmed_areader_codec(kmed_audio_reader *r);
-/* Returns: >0 = floats written (allocated buffer, free with kmed_free_floats), 0 = EOF, -1 = error */
-int32_t kmed_areader_next(kmed_audio_reader *r, float **out_samples);
-void kmed_free_floats(float *ptr);
-float kmed_get_float(const float *arr, size_t idx);
+/* How many numbers `kmed_areader_take` can give now, 0 = the end, -1 = error */
+int32_t kmed_areader_next(kmed_audio_reader *r);
+void kmed_areader_take(kmed_audio_reader *r, float *out, size_t count);
 
 /* Video encoder (RGBA8 frames -> MP4 / MKV / AVI / MOV via libswscale + libavcodec + libavformat) */
 kmed_video_writer *kmed_vwriter_create(
@@ -80,14 +82,5 @@ void kmed_vwriter_close(kmed_video_writer *w);
 
 /* Lossless container remuxing (packet stream copy without re-encoding) */
 bool kmed_remux(const char *src_path, const char *dst_path);
-
-/* Standard PCM WAV audio writer (zero codec compatibility issues across all players) */
-bool kmed_write_wav_f32(
-    const char *path,
-    int32_t sample_rate,
-    int32_t channels,
-    const float *samples,
-    size_t sample_count
-);
 
 #endif

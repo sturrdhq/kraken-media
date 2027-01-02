@@ -1,4 +1,5 @@
 import "std/c"
+import "std/fs"
 
 extern "C" from "media_shim.h" {
     struct kmed_probe
@@ -42,12 +43,8 @@ extern "C" from "media_shim.h" {
     fn kmed_vreader_duration(r: *mut kmed_video_reader) -> f64
     fn kmed_vreader_codec(r: *mut kmed_video_reader) -> *u8
     fn kmed_vreader_seek(r: *mut kmed_video_reader, sec: f64) -> bool
-    fn kmed_vreader_next(
-        r: *mut kmed_video_reader,
-        rgba_out: *mut u8,
-        rgba_cap: usize,
-        pts_sec: *mut f64,
-    ) -> i32
+    fn kmed_vreader_next(r: *mut kmed_video_reader, from_sec: f64) -> i32
+    fn kmed_vreader_take(r: *mut kmed_video_reader, rgba: *mut u8, pts_sec: *mut f64) -> bool
 
     fn kmed_areader_open(
         path: *u8,
@@ -59,9 +56,8 @@ extern "C" from "media_shim.h" {
     fn kmed_areader_channels(r: *mut kmed_audio_reader) -> i32
     fn kmed_areader_duration(r: *mut kmed_audio_reader) -> f64
     fn kmed_areader_codec(r: *mut kmed_audio_reader) -> *u8
-    fn kmed_areader_next(r: *mut kmed_audio_reader, out_samples: *mut (*mut f32?)) -> i32
-    fn kmed_free_floats(ptr: *mut f32?)
-    fn kmed_get_float(arr: *f32, idx: usize) -> f32
+    fn kmed_areader_next(r: *mut kmed_audio_reader) -> i32
+    fn kmed_areader_take(r: *mut kmed_audio_reader, out: *mut f32, count: usize)
 
     fn kmed_vwriter_create(
         path: *u8,
@@ -77,13 +73,6 @@ extern "C" from "media_shim.h" {
     fn kmed_vwriter_close(w: *mut kmed_video_writer)
 
     fn kmed_remux(src_path: *u8, dst_path: *u8) -> bool
-    fn kmed_write_wav_f32(
-        path: *u8,
-        sample_rate: i32,
-        channels: i32,
-        samples: *f32,
-        sample_count: usize,
-    ) -> bool
 }
 
 /// Frame-by-frame streaming video decoder backed by FFmpeg `libavformat`, `libavcodec`, and `libswscale`.
@@ -115,10 +104,12 @@ pub struct VideoReader {
     }
 
     /// Opens the primary video stream of `path`, scaling every decoded frame to `out_width x out_height`
-    /// via `libswscale` (pass `0, 0` for native size).
+    /// via `libswscale` (pass `0, 0` for native size). A frame can have up to 100 million pixels.
     pub fn open_scaled(path: &str, out_width: int, out_height: int) -> VideoReader fails str {
-        let cp = c.text(path) else { fail str("path contains NUL byte") }
-        let raw = kmed_vreader_open(&cp, out_width as i32, out_height as i32) else {
+        let width = try in_range("the width", out_width, 0, MOST_SIDE)
+        let height = try in_range("the height", out_height, 0, MOST_SIDE)
+        let cp = try c_path(path)
+        let raw = kmed_vreader_open(&cp, width, height) else {
             fail last_error()
         }
         return VideoReader(raw: raw)
@@ -156,27 +147,27 @@ pub struct VideoReader {
         }
     }
 
-    /// Decodes the next video frame into RGBA8 pixels, or returns `none` at end-of-file.
+    /// Decodes the next video frame into RGBA8 pixels, or returns `none` at end-of-file. After an error because of a damaged part
+    /// of the file, you can call it again and go on behind that part.
     pub fn next_frame(&mut self) -> VideoFrame? fails str {
-        let w = self.width()
-        let h = self.height()
-        let byte_len = (w * h * 4) as usize
-        let mut rgba: [u8] = []
-        rgba.reserve(byte_len)
-        let mut i = 0usize
-        while i < byte_len {
-            rgba.push(0u8)
-            i += 1
-        }
+        return try self.next_frame_from(-float.inf)
+    }
+
+    /// The next frame that is shown at `sec` seconds or later. The ones before are left out, which is much quicker than reading
+    /// them. If the video ends before, you get its last frame.
+    pub fn next_frame_from(&mut self, sec: float) -> VideoFrame? fails str {
+        let found = kmed_vreader_next(self.raw, sec)
+        if found < 0i32 { fail last_error() }
+        if found == 0i32 { return none }
+        let width = self.width()
+        let height = self.height()
+        let size = (width * height * 4) as usize
+        // FFmpeg can write a few bytes behind the last pixel.
+        let mut rgba = zero_bytes(size + 64)
         let mut pts: f64 = 0.0
-        let status = kmed_vreader_next(self.raw, &mut rgba, byte_len, &mut pts)
-        if status < 0i32 {
-            fail last_error()
-        }
-        if status == 0i32 {
-            return none
-        }
-        return VideoFrame(width: w, height: h, pts_sec: pts, rgba: rgba)
+        if !kmed_vreader_take(self.raw, &mut rgba, &mut pts) { fail last_error() }
+        rgba.truncate(size)
+        return VideoFrame(width: width, height: height, pts_sec: pts, rgba: rgba)
     }
 }
 
@@ -201,8 +192,10 @@ pub struct AudioReader {
         target_rate: int,
         target_channels: int,
     ) -> AudioReader fails str {
-        let cp = c.text(path) else { fail str("path contains NUL byte") }
-        let raw = kmed_areader_open(&cp, target_rate as i32, target_channels as i32) else {
+        let rate = try in_range("the sample rate", target_rate, 0, MOST_RATE)
+        let channels = try in_range("the number of channels", target_channels, 0, MOST_CHANNELS)
+        let cp = try c_path(path)
+        let raw = kmed_areader_open(&cp, rate, channels) else {
             fail last_error()
         }
         return AudioReader(raw: raw)
@@ -230,30 +223,18 @@ pub struct AudioReader {
 
     /// Decodes the next chunk of interleaved float32 PCM samples, or returns `none` at end-of-file.
     pub fn next_chunk(&mut self) -> [f32]? fails str {
-        let mut ptr: *mut f32? = none
-        let count = kmed_areader_next(self.raw, &mut ptr)
-        if count < 0i32 {
-            fail last_error()
-        }
-        if count == 0i32 {
-            return none
-        }
-        let p = ptr else { return none }
-        let n = count as usize
-        let mut out: [f32] = []
-        out.reserve(n)
-        let mut i = 0usize
-        while i < n {
-            out.push(kmed_get_float(p, i))
-            i += 1
-        }
-        kmed_free_floats(p)
+        let count = kmed_areader_next(self.raw)
+        if count < 0i32 { fail last_error() }
+        if count == 0i32 { return none }
+        let mut out = zeros(count as usize)
+        kmed_areader_take(self.raw, &mut out, out.len())
         return out
     }
 }
 
 /// Video encoder that converts RGBA8 frames into MP4, MKV, MOV, or AVI files via FFmpeg.
-/// Automatically flushes and closes on drop (or call `.finish()` explicitly to check for write errors).
+/// Call `finish` at the end: it writes what is missing, and tells you if that fails, for example because the disk is full.
+/// Without it, the file is finished when the writer goes away, and nobody hears of a failure.
 ///
 /// ```kraken
 /// import "media"
@@ -280,16 +261,32 @@ pub struct VideoWriter {
 
     /// Creates a new video file using explicit `VideoEncodeConfig` settings.
     pub fn create(path: &str, cfg: &VideoEncodeConfig) -> VideoWriter fails str {
-        let cp = c.text(path) else { fail str("path contains NUL byte") }
-        let cc = c.text(&cfg.codec) else { fail str("codec name contains NUL byte") }
+        let width = try in_range("the width", cfg.width, 2, MOST_SIDE)
+        let height = try in_range("the height", cfg.height, 2, MOST_SIDE)
+        if width % 2i32 != 0i32 || height % 2i32 != 0i32 {
+            fail f"the width and the height of a video have to be even, and this one is {width} x {height}"
+        }
+        if (width as int) * (height as int) > MOST_PIXELS {
+            fail str("a frame has too many pixels, the limit is 100 million")
+        }
+        let fps = try in_range("the frames per second", cfg.fps, 1, 1000)
+        if cfg.bit_rate < 1 { fail f"the bit rate has to be 1 or more, and it is {cfg.bit_rate}" }
+        let gop_size = try in_range(
+            "the number of frames between key frames",
+            cfg.gop_size,
+            0,
+            100000,
+        )
+        let cp = try c_path(path)
+        let cc = c.text(&cfg.codec) else { fail str("the name of the codec has a zero byte in it") }
         let raw = kmed_vwriter_create(
             &cp,
             &cc,
-            cfg.width as i32,
-            cfg.height as i32,
-            cfg.fps as i32,
+            width,
+            height,
+            fps,
             cfg.bit_rate as i64,
-            cfg.gop_size as i32,
+            gop_size,
         ) else {
             fail last_error()
         }
@@ -334,7 +331,10 @@ pub fn ffmpeg_versions() -> str {
     return str.from_utf8(&out) else str("")
 }
 
-/// Probes any audio or video file and returns its container and stream metadata.
+/// Probes an audio or video file and returns its container and stream metadata.
+///
+/// This and all other functions only read files that have all they need in themselves. Addresses such as `http://`, and playlists,
+/// which name further files, are refused. So a file from a stranger can't lead to another one.
 ///
 /// ```kraken
 /// import "media"
@@ -345,7 +345,7 @@ pub fn ffmpeg_versions() -> str {
 /// }
 /// ```
 pub fn probe(path: &str) -> MediaInfo fails str {
-    let cp = c.text(path) else { fail str("path contains NUL byte") }
+    let cp = try c_path(path)
     let mut hdr = kmed_probe_header(
         format_name: [0u8; 128],
         duration_sec: 0.0,
@@ -407,22 +407,16 @@ pub fn extract_frame(path: &str, timestamp_sec: float) -> VideoFrame fails str {
     if timestamp_sec > 0.0 {
         try reader.seek(timestamp_sec)
     }
-    let mut last: VideoFrame? = none
-    while true {
-        let f = (try reader.next_frame()) else { break }
-        if f.pts_sec >= timestamp_sec || timestamp_sec <= 0.0 {
-            return f
-        }
-        last = f
+    let frame = (try reader.next_frame_from(timestamp_sec)) else {
+        fail f"no video frame found in '{path}'"
     }
-    if let f = last {
-        return f
-    }
-    fail f"no video frame found in '{path}'"
+    return frame
 }
 
 /// Decodes the entire audio stream of `path` into interleaved float32 PCM samples.
 /// Pass `0` for `target_rate` or `target_channels` to keep the source format.
+///
+/// An hour of stereo needs about 1.3 GB of memory. Use an `AudioReader` for long files and for files from strangers.
 pub fn decode_audio(path: &str, target_rate: int, target_channels: int) -> AudioBuffer fails str {
     let mut reader = try AudioReader.open_resampled(path, target_rate, target_channels)
     let rate = reader.sample_rate()
@@ -430,9 +424,7 @@ pub fn decode_audio(path: &str, target_rate: int, target_channels: int) -> Audio
     let mut all: [f32] = []
     while true {
         let chunk = (try reader.next_chunk()) else { break }
-        for s in &chunk {
-            all.push(s)
-        }
+        all.extend(&chunk)
     }
     return AudioBuffer(sample_rate: rate, channels: ch, samples: all)
 }
@@ -445,34 +437,91 @@ pub fn create_video(path: &str, width: int, height: int, fps: int) -> VideoWrite
 
 /// Losslessly remuxes streams from `src_path` into `dst_path` (for example `.mp4` to `.mkv`) without re-encoding.
 pub fn remux(src_path: &str, dst_path: &str) fails str {
-    let cs = c.text(src_path) else { fail str("src path contains NUL byte") }
-    let cd = c.text(dst_path) else { fail str("dst path contains NUL byte") }
+    let cs = try c_path(src_path)
+    let cd = try c_path(dst_path)
     if !kmed_remux(&cs, &cd) {
         fail last_error()
     }
 }
 
-/// Writes normalized interleaved float32 PCM samples (`[-1.0, 1.0]`) to a 16-bit PCM WAV file.
+/// Writes normalized interleaved float32 PCM samples (`[-1.0, 1.0]`) to a 16-bit PCM WAV file. What is outside of that is cut off.
 pub fn write_wav(path: &str, sample_rate: int, channels: int, samples: &[f32]) fails str {
-    let cp = c.text(path) else { fail str("path contains NUL byte") }
-    if !kmed_write_wav_f32(&cp, sample_rate as i32, channels as i32, samples, samples.len()) {
-        fail last_error()
+    let rate = (try in_range("the sample rate", sample_rate, 1, MOST_RATE)) as u32
+    let count = (try in_range("the number of channels", channels, 1, MOST_CHANNELS)) as u32
+    if samples.len() % (count as usize) != 0 {
+        fail f"{samples.len()} samples can't be shared out evenly to {channels} channels"
     }
+    let size = samples.len() * 2
+    if size > 4294967000 { fail str("a WAV file can't be larger than 4 GB") }
+    let mut out: [u8] = []
+    out.reserve(44 + size)
+    out.extend("RIFF".bytes())
+    push_u32(&mut out, 36u32 + (size as u32))
+    out.extend("WAVEfmt ".bytes())
+    push_u32(&mut out, 16u32)
+    // 1 means plain numbers.
+    push_u16(&mut out, 1u16)
+    push_u16(&mut out, count as u16)
+    push_u32(&mut out, rate)
+    push_u32(&mut out, rate * count * 2u32)
+    push_u16(&mut out, (count * 2u32) as u16)
+    push_u16(&mut out, 16u16)
+    out.extend("data".bytes())
+    push_u32(&mut out, size as u32)
+    for s in samples {
+        // `max` and `min` would make -1.0 out of a nan.
+        let level = s.is_nan() ? 0.0f32 : s.max(-1.0).min(1.0)
+        push_u16(&mut out, (level * 32767.0).round() as i16 as u16)
+    }
+    try fs.write_bytes(path, &out)
+}
+
+fn push_u16(out: &mut [u8], n: u16) {
+    out.push((n & 255u16) as u8)
+    out.push((n >> 8) as u8)
+}
+
+fn push_u32(out: &mut [u8], n: u32) {
+    push_u16(out, (n & 65535u32) as u16)
+    push_u16(out, (n >> 16) as u16)
 }
 
 /// Convenience helper creating a solid-color RGBA8 frame buffer (`width * height * 4` bytes).
 pub fn solid_rgba(width: int, height: int, r: u8, g: u8, b: u8) -> [u8] {
-    let count = (width * height) as usize
-    let mut out: [u8] = []
-    out.reserve(count * 4)
-    let mut i = 0usize
-    while i < count {
-        out.push(r)
-        out.push(g)
-        out.push(b)
-        out.push(255u8)
-        i += 1
+    let mut row: [u8] = []
+    for _ in 0..width {
+        row.extend(&[r, g, b, 255u8])
     }
+    let mut out: [u8] = []
+    out.reserve(row.len() * (height.max(0) as usize))
+    for _ in 0..height { out.extend(&row) }
+    return out
+}
+
+const MOST_SIDE: int = 65536
+/// As in the C code.
+const MOST_PIXELS: int = 100000000
+const MOST_RATE: int = 768000
+const MOST_CHANNELS: int = 64
+
+/// C gets numbers of 32 bits, and a larger one would become another number there without a word.
+fn in_range(name: &str, value: int, least: int, most: int) -> i32 fails str {
+    if value < least || value > most {
+        fail f"{name} has to be between {least} and {most}, and it is {value}"
+    }
+    return value as i32
+}
+
+fn c_path(path: &str) -> [u8] fails str {
+    return c.text(path) else { fail str("the path has a zero byte in it") }
+}
+
+const ZEROS: [f32; 1024] = [0.0; 1024]
+
+fn zeros(count: usize) -> [f32] {
+    let mut out: [f32] = []
+    out.reserve(count)
+    while out.len() < count { out.extend(ZEROS[..(count - out.len()).min(1024)]) }
     return out
 }
 
@@ -499,4 +548,13 @@ fn fixed_cstr_128(buf: &[u8; 128]) -> str {
         i += 1
     }
     return str.from_utf8(&bytes) else str("")
+}
+
+const ZERO_BYTES: [u8; 4096] = [0; 4096]
+
+fn zero_bytes(count: usize) -> [u8] {
+    let mut out: [u8] = []
+    out.reserve(count)
+    while out.len() < count { out.extend(ZERO_BYTES[..(count - out.len()).min(4096)]) }
+    return out
 }

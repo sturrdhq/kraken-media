@@ -1,5 +1,12 @@
 import "media"
-import { StreamKind, VideoReader } from "media"
+import {
+    MediaInfo,
+    StreamKind,
+    VideoEncodeConfig,
+    VideoFrame,
+    VideoReader,
+    VideoWriter,
+} from "media"
 import "std/fs"
 import "std/math"
 import "std/path"
@@ -205,4 +212,256 @@ test "write WAV sine tone, probe audio stream, decode native PCM, and resample 4
     assert(peak > 0.4f32 && peak < 0.75f32)
 
     fs.remove_all(&dir) else _ {}
+}
+
+// What shouldn't work, and files that are broken or meant to do harm.
+
+struct Wrong {
+    width: int
+    height: int
+    fps: int
+    codec: str
+    want: str
+}
+
+fn clip(path: &str, width: int, height: int, count: int, fps: int, codec: &str) fails str {
+    let mut cfg = VideoEncodeConfig.standard(width, height, fps)
+    cfg.codec = codec.copy()
+    let mut w = try VideoWriter.create(path, &cfg)
+    for i in 0..count {
+        try w.write_rgba(&media.solid_rgba(width, height, (i * 10) as u8, 200u8, 40u8))
+    }
+    try w.finish()
+}
+
+fn check_settings(dir: &str) fails str {
+    let to = path.join(dir, "x.mp4")
+    try fs.write_file(&to, "an old file")
+    for wrong in &[
+        Wrong(width: 0, height: 48, fps: 16, codec: str(""), want: str("the width has to be")),
+        Wrong(width: 64, height: -2, fps: 16, codec: str(""), want: str("the height has to be")),
+        Wrong(width: 63, height: 48, fps: 16, codec: str(""), want: str("have to be even")),
+        Wrong(
+            width: 4294967360,
+            height: 48,
+            fps: 16,
+            codec: str(""),
+            want: str("the width has to be"),
+        ),
+        Wrong(width: 60000, height: 60000, fps: 16, codec: str(""), want: str("too many pixels")),
+        Wrong(width: 64, height: 48, fps: 0, codec: str(""), want: str("the frames per second")),
+        Wrong(
+            width: 64,
+            height: 48,
+            fps: 16,
+            codec: str("h265x"),
+            want: str("no video encoder 'h265x'"),
+        ),
+        Wrong(
+            width: 64,
+            height: 48,
+            fps: 16,
+            codec: str("aac"),
+            want: str("no video encoder 'aac'"),
+        ),
+    ] {
+        let mut said = str("nothing")
+        clip(&to, wrong.width, wrong.height, 0, wrong.fps, &wrong.codec) else err { said = err }
+        assert(said.contains(&wrong.want), said)
+    }
+    // Wrong settings don't touch a file that is there.
+    assert(try fs.read_file(&to) == "an old file")
+    let mut w = try media.create_video(&to, 64, 48, 16)
+    let mut said = str("nothing")
+    w.write_rgba(&[1u8, 2u8, 3u8]) else err { said = err }
+    assert(said.contains("width * height * 4"), said)
+    // The fields are only there to be read.
+    w.width = 100000
+    w.write_rgba(&media.solid_rgba(64, 48, 1u8, 2u8, 3u8)) else err { assert(false, err) }
+    try w.finish()
+    try w.finish()
+    said = str("nothing")
+    w.write_rgba(&media.solid_rgba(64, 48, 1u8, 2u8, 3u8)) else err { said = err }
+    assert(said.contains("finished already"), said)
+}
+
+fn check_strangers(dir: &str) fails str {
+    let real = path.join(dir, "real.mp4")
+    try clip(&real, 64, 48, 8, 16, "mpeg4")
+    let list = path.join(dir, "list.mp4")
+    for text in [
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nreal.mp4\n#EXT-X-ENDLIST\n",
+        "ffconcat version 1.0\nfile real.mp4\n",
+        "",
+        "not a video",
+    ] {
+        try fs.write_file(&list, text)
+        let mut is_refused = false
+        let _ = media.probe(&list) else _ {
+            is_refused = true
+            MediaInfo(format: str(""), duration_sec: 0.0, bit_rate: 0, streams: [])
+        }
+        assert(is_refused, text)
+    }
+    for address in [
+        "http://127.0.0.1:1/a.mp4", "concat:a.mp4|b.mp4", "pipe:0", "file:real.mp4", "a\0b.mp4",
+    ] {
+        let mut is_refused = false
+        let _ = media.extract_frame(address, 0.0) else _ {
+            is_refused = true
+            VideoFrame(width: 0, height: 0, pts_sec: 0.0, rgba: [])
+        }
+        assert(is_refused, address)
+    }
+    // Each place where a file can end too early, and single wrong bytes.
+    let whole = try fs.read_bytes(&real)
+    let cut = path.join(dir, "cut.mp4")
+    let mut readable = 0
+    for i in 0..60 {
+        let mut part = whole[..whole.len() * (i as usize) / 60].copy()
+        if i % 2 == 1 {
+            part = whole.copy()
+            let at = (i as usize * 7919) % part.len()
+            part[at] = part[at] ^ 255u8
+        }
+        try fs.write_bytes(&cut, &part)
+        let mut reader = VideoReader.open(&cut) else _ { continue }
+        for _ in 0..20 {
+            let _ = reader.next_frame() else _ { none } else { break }
+            readable += 1
+        }
+    }
+    assert(readable > 0)
+}
+
+fn check_changes(dir: &str) fails str {
+    // Two videos of different sizes, one behind the other in one file.
+    let small = path.join(dir, "small.ts")
+    let large = path.join(dir, "large.ts")
+    try clip(&small, 64, 48, 8, 16, "mpeg2video")
+    try clip(&large, 320, 240, 8, 16, "mpeg2video")
+    let both = path.join(dir, "both.ts")
+    let mut bytes = try fs.read_bytes(&small)
+    bytes.extend(&(try fs.read_bytes(&large)))
+    try fs.write_bytes(&both, &bytes)
+    let mut reader = try VideoReader.open(&both)
+    let mut count = 0
+    while true {
+        let frame = (try reader.next_frame()) else { break }
+        assert(frame.rgba.len() == (reader.width() * reader.height() * 4) as usize)
+        assert(frame.rgba[1] > 150u8 && frame.rgba[frame.rgba.len() - 3] > 150u8)
+        count += 1
+    }
+    // FFmpeg itself loses one frame where the two files meet.
+    assert(count == 15 || count == 16, f"{count}")
+
+    // Copying into another format, and onto itself.
+    let out = path.join(dir, "both.mkv")
+    try media.remux(&large, &out)
+    assert((try media.probe(&out)).streams.len() == 1)
+    let link = path.join(dir, "link.mkv")
+    try fs.symlink(&out, &link)
+    for target in [&out, &link] {
+        let mut said = str("nothing")
+        media.remux(&out, target) else err { said = err }
+        assert(said.contains("same file"), said)
+    }
+    assert((try media.probe(&out)).streams.len() == 1)
+    let mut said = str("nothing")
+    media.remux(&out, &path.join(dir, "no/such/folder.mkv")) else err { said = err }
+    assert(said.contains("failed to open the new file"), said)
+}
+
+fn check_times(dir: &str) fails str {
+    let clip_path = path.join(dir, "times.mp4")
+    try clip(&clip_path, 64, 48, 32, 16, "mpeg4")
+    let mut reader = try VideoReader.open(&clip_path)
+    for sec in [float.nan, -5.0, 0.0] {
+        try reader.seek(sec)
+        let frame = (try reader.next_frame()) else { fail str("no frame") }
+        assert(frame.pts_sec == 0.0)
+    }
+    assert((try media.extract_frame(&clip_path, 1.0)).pts_sec == 1.0)
+    assert((try media.extract_frame(&clip_path, 1.03)).pts_sec == 1.0625)
+    // Behind the end, it is the last frame. Then there is none.
+    assert((try media.extract_frame(&clip_path, 1000.0)).pts_sec == 1.9375)
+    try reader.seek(float.inf)
+    let _ = (try reader.next_frame_from(float.inf)) else { fail str("no last frame") }
+    assert((try reader.next_frame()).is_none() && (try reader.next_frame_from(float.inf)).is_none())
+}
+
+fn check_wav(dir: &str) fails str {
+    let to = path.join(dir, "a.wav")
+    let samples = [0.5f32, -2.0f32, f32.nan, 1.0f32, f32.inf, -0.25f32]
+    let mut said = str("nothing")
+    media.write_wav(&to, 8000, 4, &samples) else err { said = err }
+    assert(said.contains("shared out evenly"), said)
+    media.write_wav(&to, 0, 1, &samples) else err { said = err }
+    assert(said.contains("the sample rate"), said)
+    media.write_wav(&to, 8000, 65537, &samples) else err { said = err }
+    assert(said.contains("the number of channels"), said)
+    try media.write_wav(&to, 8000, 2, &samples)
+    let back = try media.decode_audio(&to, 0, 0)
+    assert(back.samples.len() == 6 && back.channels == 2 && back.sample_rate == 8000)
+    assert(back.samples[1] < -0.99f32 && back.samples[2] == 0.0f32 && back.samples[4] > 0.99f32)
+}
+
+test "wrong settings are errors, and keep the old file" {
+    media.set_quiet(true)
+    let dir = fs.make_temp_dir() else err {
+        assert(false, err)
+        return
+    }
+    let mut said = str("")
+    check_settings(&dir) else err { said = err }
+    fs.remove_all(&dir) else _ {}
+    assert(said == "", said)
+}
+
+test "files from strangers can't lead to other files, and broken ones are errors" {
+    media.set_quiet(true)
+    let dir = fs.make_temp_dir() else err {
+        assert(false, err)
+        return
+    }
+    let mut said = str("")
+    check_strangers(&dir) else err { said = err }
+    fs.remove_all(&dir) else _ {}
+    assert(said == "", said)
+}
+
+test "a video can change its size, and is never copied onto itself" {
+    media.set_quiet(true)
+    let dir = fs.make_temp_dir() else err {
+        assert(false, err)
+        return
+    }
+    let mut said = str("")
+    check_changes(&dir) else err { said = err }
+    fs.remove_all(&dir) else _ {}
+    assert(said == "", said)
+}
+
+test "seeking to any time" {
+    media.set_quiet(true)
+    let dir = fs.make_temp_dir() else err {
+        assert(false, err)
+        return
+    }
+    let mut said = str("")
+    check_times(&dir) else err { said = err }
+    fs.remove_all(&dir) else _ {}
+    assert(said == "", said)
+}
+
+test "WAV files with wrong settings and impossible numbers" {
+    media.set_quiet(true)
+    let dir = fs.make_temp_dir() else err {
+        assert(false, err)
+        return
+    }
+    let mut said = str("")
+    check_wav(&dir) else err { said = err }
+    fs.remove_all(&dir) else _ {}
+    assert(said == "", said)
 }
