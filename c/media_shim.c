@@ -151,7 +151,7 @@ static int new_file_open(new_file *f, AVIOContext **pb, const char *path) {
 /* Pictures are the formats of FFmpeg that open their files themselves, one for each frame. With a single name, each of them would
  * be written over the one before, and over a picture that was there already. */
 static bool is_one_picture(const AVFormatContext *fmt, const char *path) {
-    return strncmp(fmt->oformat->name, "image2", 6) == 0 && strchr(path, '%') == NULL;
+    return strncmp(fmt->oformat->name, "image2", 6) == 0 && av_filename_number_test(path) != 1;
 }
 
 static const char ONE_PICTURE[] = "a video can't go into one picture, so the name needs a number in it, such as frame-%04d.png";

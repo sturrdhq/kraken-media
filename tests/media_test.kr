@@ -523,7 +523,7 @@ fn check_old_files(dir: &str) fails str {
     try fs.remove(&link)
     try fs.remove(&behind)
     // A video has no place in one picture.
-    for name in ["old.jpg", "old.png"] {
+    for name in ["old.jpg", "old.png", "50%.png", "a%b.jpg", "%%.png"] {
         let picture = path.join(dir, name)
         try fs.write_file(&picture, "an old picture")
         let mut count = 0

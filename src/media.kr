@@ -234,7 +234,8 @@ pub struct AudioReader {
 
 /// Video encoder that converts RGBA8 frames into MP4, MKV, MOV, or AVI files via FFmpeg.
 /// Call `finish` at the end: it writes what is missing, and only then the file gets its name. Without it, such as after an error in
-/// the middle, there is no new file, and one that was there before stays as it is.
+/// the middle, there is no new file, and one that was there before stays as it is. Only the formats that consist of many files,
+/// `.m3u8` and `.mpd`, are written directly.
 ///
 /// ```kraken
 /// import "media"
