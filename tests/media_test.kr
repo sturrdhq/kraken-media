@@ -467,6 +467,13 @@ test "WAV files with wrong settings and impossible numbers" {
 }
 
 // After each error, the old file is there as it was, and nothing else is in the folder.
+fn leave_early(to: &str) fails str {
+    let mut w = try media.create_video(to, 64, 48, 16)
+    for _ in 0..3 { try w.write_rgba(&media.solid_rgba(64, 48, 1u8, 2u8, 3u8)) }
+    try w.write_rgba(&media.solid_rgba(32, 48, 1u8, 2u8, 3u8))
+    try w.finish()
+}
+
 fn check_old_files(dir: &str) fails str {
     let good = path.join(dir, "good.mp4")
     try clip(&good, 64, 48, 4, 16, "")
@@ -490,7 +497,53 @@ fn check_old_files(dir: &str) fails str {
     assert(try fs.read_file(&to) == "an old file")
     try w.finish()
     assert((try media.probe(&to)).streams.len() == 1)
+    try fs.write_file(&to, "an old file")
+    // A program that leaves in the middle.
+    let mut error = str("")
+    leave_early(&to) else err { error = err }
+    assert(error.contains("exactly") && try fs.read_file(&to) == "an old file", error)
     try fs.remove(&to)
+    // And without an old file, there is none at all.
+    leave_early(&to) else _ {}
+    assert(!fs.exists(&to))
+    // A link to a file that isn't there yet: the link stays, and the file is behind it, but only if the video is whole.
+    let link = path.join(dir, "link.mp4")
+    let behind = path.join(dir, "behind.mp4")
+    try fs.symlink(&behind, &link)
+    leave_early(&link) else _ {}
+    assert((try fs.symlink_metadata(&link)).is_symlink && !fs.exists(&behind))
+    try clip(&link, 64, 48, 4, 16, "")
+    assert(
+        (try fs.symlink_metadata(&link)).is_symlink &&
+            (try media.probe(&behind)).streams.len() == 1,
+    )
+    // And a link to one that is there.
+    leave_early(&link) else _ {}
+    assert((try media.probe(&behind)).streams.len() == 1)
+    try fs.remove(&link)
+    try fs.remove(&behind)
+    // A video has no place in one picture.
+    for name in ["old.jpg", "old.png"] {
+        let picture = path.join(dir, name)
+        try fs.write_file(&picture, "an old picture")
+        let mut count = 0
+        media.remux(&good, &picture) else err { count += err.contains("%04d") ? 1 : 0 }
+        clip(&picture, 64, 48, 4, 16, "") else err { count += err.contains("%04d") ? 1 : 0 }
+        assert(count == 2 && try fs.read_file(&picture) == "an old picture", name)
+        try fs.remove(&picture)
+    }
+    // A simple WAV file doesn't say which channel is which.
+    let wav = path.join(dir, "sound.wav")
+    for channels in [1, 2] {
+        try media.write_wav(&wav, 44100, channels, &[0.0f32; 8820].copy())
+        for ending in ["flv", "mkv", "mov"] {
+            let sound = path.join(dir, f"sound.{ending}")
+            try media.remux(&wav, &sound)
+            assert((try media.probe(&sound)).streams.len() == 1, ending)
+            try fs.remove(&sound)
+        }
+    }
+    try fs.remove(&wav)
     try fs.remove(&good)
     let left = try fs.list_dir(dir)
     assert(left.len() == 0, f"{left.len()} files are left")

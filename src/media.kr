@@ -233,8 +233,8 @@ pub struct AudioReader {
 }
 
 /// Video encoder that converts RGBA8 frames into MP4, MKV, MOV, or AVI files via FFmpeg.
-/// Call `finish` at the end: it writes what is missing, and tells you if that fails, for example because the disk is full.
-/// Without it, the file is finished when the writer goes away, and nobody hears of a failure.
+/// Call `finish` at the end: it writes what is missing, and only then the file gets its name. Without it, such as after an error in
+/// the middle, there is no new file, and one that was there before stays as it is.
 ///
 /// ```kraken
 /// import "media"
@@ -300,7 +300,7 @@ pub struct VideoWriter {
         }
     }
 
-    /// Flushes delayed encoder frames and writes the container trailer.
+    /// Writes what is missing, and gives the file its name. It fails if that isn't possible, for example because the disk is full.
     pub fn finish(&mut self) fails str {
         if !kmed_vwriter_finish(self.raw) {
             fail last_error()

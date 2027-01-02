@@ -46,7 +46,7 @@ fn main() fails str {
 - **Limits.** A frame can have up to 100 million pixels. Width and height of a new video have to be even.
 - **One frame from the middle.** `extract_frame`, or `next_frame_from` on a reader, skips the frames before it without turning them into RGBA.
 - **Long sound.** `decode_audio` keeps everything in memory, about 1.3 GB for an hour of stereo. An `AudioReader` gives it piece by piece.
-- **Call `finish`** at the end of a video. It tells you if the disk was full.
+- **Call `finish`** at the end of a video. Without it, there is no new file, and one that was there before stays. It also tells you if the disk was full.
 
 ## Make a video and look at it
 

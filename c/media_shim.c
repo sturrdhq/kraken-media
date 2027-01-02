@@ -42,6 +42,10 @@ static void set_err(const char *msg) {
 }
 
 static void set_av_err(const char *prefix, int errnum) {
+    if (errnum == 0) {
+        snprintf(g_last_err, sizeof(g_last_err), "%s", prefix);
+        return;
+    }
     char avbuf[256] = "";
     av_strerror(errnum, avbuf, sizeof(avbuf));
     snprintf(g_last_err, sizeof(g_last_err), "%s: %s", prefix, avbuf);
@@ -96,6 +100,8 @@ typedef struct {
     char *target;
     /* NULL if it is written directly: to a pipe or a device, or if no new file can be made in the folder. */
     char *part;
+    /* It is written directly, and it wasn't there before. So it goes away again if it doesn't get whole. */
+    bool is_new;
 } new_file;
 
 static bool make_part(new_file *f, const struct stat *old) {
@@ -118,20 +124,37 @@ static bool make_part(new_file *f, const struct stat *old) {
 }
 
 static int new_file_open(new_file *f, AVIOContext **pb, const char *path) {
-    struct stat old;
+    struct stat old, link;
     bool is_there = stat(path, &old) == 0;
+    /* A link to a file that isn't there yet stays a link, and the file is made behind it. */
+    bool is_link = !is_there && lstat(path, &link) == 0;
     /* A file that can't be changed stays as it is. */
     if (is_there && access(path, W_OK) != 0) return AVERROR(errno);
     /* If the name is a link, the file behind it gets replaced, and not the link. */
     f->target = is_there ? realpath(path, NULL) : strdup(path);
     if (f->target == NULL) return AVERROR(errno);
-    if (!is_there || S_ISREG(old.st_mode)) make_part(f, is_there ? &old : NULL);
+    if (!is_link && (!is_there || S_ISREG(old.st_mode))) make_part(f, is_there ? &old : NULL);
     char *url = file_url(f->part != NULL ? f->part : f->target);
     if (url == NULL) return AVERROR(ENOMEM);
     int ret = avio_open(pb, url, AVIO_FLAG_WRITE);
     free(url);
+    f->is_new = ret >= 0 && f->part == NULL && !is_there;
+    /* Now it has a path of its own, which isn't the one of the link. */
+    char *behind = f->is_new && is_link ? realpath(path, NULL) : NULL;
+    if (behind != NULL) {
+        free(f->target);
+        f->target = behind;
+    }
     return ret;
 }
+
+/* Pictures are the formats of FFmpeg that open their files themselves, one for each frame. With a single name, each of them would
+ * be written over the one before, and over a picture that was there already. */
+static bool is_one_picture(const AVFormatContext *fmt, const char *path) {
+    return strncmp(fmt->oformat->name, "image2", 6) == 0 && strchr(path, '%') == NULL;
+}
+
+static const char ONE_PICTURE[] = "a video can't go into one picture, so the name needs a number in it, such as frame-%04d.png";
 
 /* Ends it. Without `is_whole`, the file that was there before stays. */
 static int new_file_end(new_file *f, bool is_whole) {
@@ -142,7 +165,10 @@ static int new_file_end(new_file *f, bool is_whole) {
             ret = AVERROR(errno);
             unlink(f->part);
         }
+    } else if (f->is_new && !is_whole) {
+        unlink(f->target);
     }
+    f->is_new = false;
     free(f->part);
     free(f->target);
     f->part = NULL;
@@ -705,6 +731,9 @@ kmed_video_writer *kmed_vwriter_create(
     const char *failed = "failed to find a format for the name of the file";
     int ret = avformat_alloc_output_context2(&w->fmt, NULL, NULL, url);
     if (ret < 0) goto fail;
+    failed = ONE_PICTURE;
+    ret = 0;
+    if (is_one_picture(w->fmt, path)) goto fail;
     failed = "out of memory";
     ret = AVERROR(ENOMEM);
     w->stream = avformat_new_stream(w->fmt, NULL);
@@ -812,7 +841,8 @@ bool kmed_vwriter_finish(kmed_video_writer *w) {
 
 void kmed_vwriter_close(kmed_video_writer *w) {
     if (w == NULL) return;
-    if (w->is_open) kmed_vwriter_finish(w);
+    /* Without `finish`, the video isn't whole: the program has left early, for example because of an error. So the new file goes
+     * away again, and the old one stays. */
     sws_freeContext(w->sws);
     av_frame_free(&w->frame);
     av_packet_free(&w->pkt);
@@ -835,7 +865,7 @@ bool kmed_remux(const char *src_path, const char *dst_path) {
     AVFormatContext *in_fmt = open_input(src_path, "failed to open the file");
     if (in_fmt == NULL) return false;
     AVFormatContext *out_fmt = NULL;
-    new_file file = {NULL, NULL};
+    new_file file = {NULL, NULL, false};
     bool ok = false;
     /* Reading can find more streams later. Those have no place in the new file. */
     unsigned count = in_fmt->nb_streams;
@@ -847,6 +877,8 @@ bool kmed_remux(const char *src_path, const char *dst_path) {
     if (stream_map == NULL || pkt == NULL || url == NULL) goto cleanup;
     failed = "failed to find a format for the name of the new file";
     if ((ret = avformat_alloc_output_context2(&out_fmt, NULL, NULL, url)) < 0) goto cleanup;
+    failed = ONE_PICTURE;
+    if (is_one_picture(out_fmt, dst_path)) goto cleanup;
 
     int out_idx = 0;
     for (unsigned i = 0; i < count; i++) {
@@ -860,6 +892,11 @@ bool kmed_remux(const char *src_path, const char *dst_path) {
         ret = AVERROR(ENOMEM);
         if (out_st == NULL || (ret = avcodec_parameters_copy(out_st->codecpar, par)) < 0) goto cleanup;
         out_st->codecpar->codec_tag = 0;
+        /* A WAV file can leave open which channel is which, and some formats end the whole program then. */
+        AVChannelLayout *channels = &out_st->codecpar->ch_layout;
+        if (par->codec_type == AVMEDIA_TYPE_AUDIO && channels->order == AV_CHANNEL_ORDER_UNSPEC && channels->nb_channels > 0) {
+            av_channel_layout_default(channels, channels->nb_channels);
+        }
         stream_map[i] = out_idx++;
     }
     failed = "failed to open the new file";
